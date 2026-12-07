@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.log
+user_calibration.npy
+user_pose_correction.json
+user_*.npy
+user_*.npz
+user_*.json
+recordings/
+*.csv
+*.mp4
+*.avi
