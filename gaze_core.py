@@ -15,14 +15,16 @@ LEFT_CORNERS = [362, 263]
 RIGHT_CORNERS = [33, 133]
 POSE_INDICES = [1, 152, 33, 263, 61, 291]
 
-# Y coordinates follow image space (positive downward) so neutral pose is near zero.
+# MediaPipe canonical face proportions (cm), relative to the nose tip.
+# Camera axes: X right, Y down, Z away from the camera. The nose is closest, so
+# every other point needs a positive Z; otherwise the model is a mirrored head.
 MODEL_POINTS = np.array([
     (0.0, 0.0, 0.0),
-    (0.0, 330.0, -65.0),
-    (-225.0, -170.0, -135.0),
-    (225.0, -170.0, -135.0),
-    (-150.0, 150.0, -125.0),
-    (150.0, 150.0, -125.0)
+    (0.0, 8.277, 3.211),
+    (-4.446, -3.791, 4.302),
+    (4.446, -3.791, 4.302),
+    (-2.456, 3.216, 3.192),
+    (2.456, 3.216, 3.192)
 ], dtype=np.float64)
 
 
@@ -55,15 +57,6 @@ def angle_difference(angle, reference):
 def circular_mean_angle(values):
     radians = np.deg2rad(np.asarray(values, dtype=float))
     return float(np.rad2deg(np.arctan2(np.mean(np.sin(radians)), np.mean(np.cos(radians)))))
-
-
-def angle_range(values):
-    values = np.asarray(values, dtype=float)
-    if values.size == 0:
-        return 0.0
-    reference = circular_mean_angle(values)
-    differences = angle_difference(values, reference)
-    return float(np.max(differences) - np.min(differences))
 
 
 def average_landmarks(landmarks, indices):
@@ -102,26 +95,6 @@ def get_eye_measurements(landmarks, frame_width, frame_height):
         return None
     average = ((left[0] + right[0]) / 2, (left[1] + right[1]) / 2)
     return left, right, average
-
-
-def get_vertical_eye_features(landmarks):
-    features = []
-    for eye_indices, iris_indices in (
-        (LEFT_EYE, LEFT_IRIS),
-        (RIGHT_EYE, RIGHT_IRIS)
-    ):
-        eye_points = np.array([[landmarks[index].x, landmarks[index].y] for index in eye_indices])
-        iris = average_landmarks(landmarks, iris_indices)
-        corner_width = abs(eye_points[3, 0] - eye_points[0, 0])
-        if corner_width <= 1e-6:
-            return None
-        top_y = np.mean([landmarks[eye_indices[index]].y for index in (1, 2)])
-        bottom_y = np.mean([landmarks[eye_indices[index]].y for index in (4, 5)])
-        features.extend((
-            (iris[1] - top_y) / corner_width,
-            (bottom_y - iris[1]) / corner_width
-        ))
-    return np.asarray(features, dtype=float)
 
 
 def get_gaze_measurements(landmarks, frame_width, frame_height):
@@ -163,11 +136,17 @@ def get_head_pose(landmarks, frame_width, frame_height):
         [0, focal_length, frame_height / 2],
         [0, 0, 1]
     ], dtype=np.float64)
+    # Start from a forward-facing head so the solver cannot settle behind the camera.
+    image_width = max(float(np.ptp(image_points[:, 0])), 1.0)
+    initial_depth = float(np.ptp(MODEL_POINTS[:, 0])) * focal_length / image_width
     success, rotation_vector, _ = cv2.solvePnP(
         MODEL_POINTS,
         image_points,
         camera_matrix,
         np.zeros((4, 1)),
+        rvec=np.zeros((3, 1)),
+        tvec=np.array([[0.0], [0.0], [initial_depth]]),
+        useExtrinsicGuess=True,
         flags=cv2.SOLVEPNP_ITERATIVE
     )
     if not success:
@@ -178,32 +157,31 @@ def get_head_pose(landmarks, frame_width, frame_height):
 
 
 def get_board_geometry():
-    board_size = int(min(SCREEN_WIDTH * 0.65, SCREEN_HEIGHT * 0.72))
-    cell_size = board_size // 3
-    board_size = cell_size * 3
-    x1 = (SCREEN_WIDTH - board_size) // 2
-    y1 = (SCREEN_HEIGHT - board_size) // 2 + 15
-    return x1, y1, board_size, cell_size
+    """Return left, top, cell width and cell height of a board that fills the screen."""
+    top = int(SCREEN_HEIGHT * 0.115)
+    cell_width = int(SCREEN_WIDTH * 0.94) // 3
+    cell_height = (SCREEN_HEIGHT - top - 12) // 3
+    return (SCREEN_WIDTH - cell_width * 3) // 2, top, cell_width, cell_height
 
 
 def get_cell_center(index):
-    x1, y1, _, cell_size = get_board_geometry()
+    x1, y1, cell_width, cell_height = get_board_geometry()
     row, column = divmod(index, 3)
     return (
-        x1 + column * cell_size + cell_size // 2,
-        y1 + row * cell_size + cell_size // 2
+        x1 + column * cell_width + cell_width // 2,
+        y1 + row * cell_height + cell_height // 2
     )
 
 
 def get_hovered_cell(position):
     if position is None:
         return None
-    x1, y1, board_size, cell_size = get_board_geometry()
+    x1, y1, cell_width, cell_height = get_board_geometry()
     x, y = int(position[0]), int(position[1])
-    if not (x1 <= x < x1 + board_size and y1 <= y < y1 + board_size):
+    if not (x1 <= x < x1 + cell_width * 3 and y1 <= y < y1 + cell_height * 3):
         return None
-    column = (x - x1) // cell_size
-    row = (y - y1) // cell_size
+    column = (x - x1) // cell_width
+    row = (y - y1) // cell_height
     return int(row * 3 + column)
 
 
@@ -212,13 +190,14 @@ def get_dwell_candidate(position, current_candidate, margin_ratio):
     if current_candidate is None or hovered == current_candidate:
         return hovered
 
-    x1, y1, _, cell_size = get_board_geometry()
+    x1, y1, cell_width, cell_height = get_board_geometry()
     row, column = divmod(current_candidate, 3)
-    margin = cell_size * margin_ratio
-    left = x1 + column * cell_size - margin
-    right = x1 + (column + 1) * cell_size + margin
-    top = y1 + row * cell_size - margin
-    bottom = y1 + (row + 1) * cell_size + margin
+    margin_x = cell_width * margin_ratio
+    margin_y = cell_height * margin_ratio
+    left = x1 + column * cell_width - margin_x
+    right = x1 + (column + 1) * cell_width + margin_x
+    top = y1 + row * cell_height - margin_y
+    bottom = y1 + (row + 1) * cell_height + margin_y
     if left <= position[0] < right and top <= position[1] < bottom:
         return current_candidate
     return hovered

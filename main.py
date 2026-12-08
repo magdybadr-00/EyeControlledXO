@@ -24,6 +24,10 @@ from gaze_config import (
     DEFAULT_PITCH_COEFFICIENT,
     DEFAULT_YAW_COEFFICIENT,
     DWELL_TIME,
+    HEAD_MODE_EXIT_CODE,
+    HEAD_PITCH_PER_CELL,
+    HEAD_YAW_PER_CELL,
+    LOCK_RELEASE_TIME,
     EYE_OPEN_RATIO_MIN,
     GAZE_PREBLINK_BUFFER_SECONDS,
     LONG_BLINK_MIN_DURATION,
@@ -39,18 +43,13 @@ from gaze_core import (
     SCREEN_HEIGHT,
     SCREEN_WIDTH,
     angle_difference,
-    average_landmarks as core_average_landmarks,
     get_board_geometry as core_get_board_geometry,
     get_cell_center as core_get_cell_center,
-    get_eye_measurements as core_get_eye_measurements,
     get_dwell_candidate,
     get_hovered_cell as core_get_hovered_cell,
-    measure_eye as core_measure_eye,
     calculate_eye_ratio as core_calculate_eye_ratio,
     get_gaze_measurements as core_get_gaze_measurements,
-    get_vertical_eye_features,
     get_head_pose as core_get_head_pose,
-    wrap_angle,
 )
 
 # ==========================================
@@ -107,42 +106,32 @@ def handle_game_click(event, x, y, flags, state):
 # CALIBRATION
 # ==========================================
 
-def train_calibration(pose_settings):
+def train_calibration():
 
     calibration = np.load(CALIBRATION_FILE)
 
-    if calibration.ndim != 2 or calibration.shape[1] not in (16, 20) or calibration.shape[0] < 15:
-        raise ValueError("Invalid gaze calibration file. Expected 16- or 20-column targets.")
+    if calibration.ndim != 2 or calibration.shape[1] != 16 or calibration.shape[0] < 9:
+        raise ValueError("Invalid gaze calibration file. Expected 16-column targets.")
 
     targets = calibration[:, 0:2]
     measurements = calibration[:, 2:4]
-    pose_offsets = np.column_stack((
-        angle_difference(calibration[:, 14], pose_settings["neutral_yaw"]),
-        angle_difference(calibration[:, 15], pose_settings["neutral_pitch"])
-    ))
     _, _, _, cell_size = get_board_geometry()
-    extra_features = calibration[:, 16:20] if calibration.shape[1] == 20 else None
     model, baseline_cell_error = select_gaze_model(
         measurements,
         targets,
-        pose_offsets,
         (SCREEN_WIDTH, SCREEN_HEIGHT),
-        cell_size,
-        extra_features
+        cell_size
     )
 
     print(f"\nGaze calibration loaded ({len(calibration)} targets).")
-    print(
-        f"Selected gaze model: {model['kind']} "
-        f"(ridge={model['alpha']:.3g})"
-    )
+    print(f"Gaze model ridge: {model['alpha']:.3g}")
     print(
         f"Leave-one-target-out RMSE: "
         f"X={model['loo_rmse_px'][0]:.0f}px, "
         f"Y={model['loo_rmse_px'][1]:.0f}px "
         f"({model['loo_cell_error'] * 100:.1f}% of a cell)"
     )
-    print(f"Affine baseline CV error: {baseline_cell_error * 100:.1f}% of a cell")
+    print(f"Unregularized CV error: {baseline_cell_error * 100:.1f}% of a cell")
     if model["loo_cell_error"] > 0.45:
         print(
             "Accuracy warning: estimated error is large relative to a cell. "
@@ -165,7 +154,8 @@ def load_pose_correction():
             "neutral_pitch": float(settings["neutral_pitch"]),
             "eye_open_baseline": np.asarray(settings["eye_open_baseline"], dtype=float),
             "eye_close_threshold": np.asarray(settings["eye_close_threshold"], dtype=float),
-            "eye_reopen_threshold": np.asarray(settings["eye_reopen_threshold"], dtype=float)
+            "eye_reopen_threshold": np.asarray(settings["eye_reopen_threshold"], dtype=float),
+            "gaze_bias_px": settings.get("gaze_bias_px", [0.0, 0.0])
         }
 
         if (
@@ -202,26 +192,6 @@ def load_pose_correction():
 # ==========================================
 # EYE MEASUREMENTS
 # ==========================================
-
-def average_landmarks(landmarks, indices):
-    return core_average_landmarks(landmarks, indices)
-
-
-def get_eye_measurements(
-    landmarks,
-    eye_indices,
-    iris_indices,
-    corner_indices,
-    frame_width,
-    frame_height
-):
-    return core_measure_eye(
-        landmarks,
-        eye_indices,
-        iris_indices,
-        corner_indices
-    )
-
 
 def get_gaze_measurements(landmarks, frame_width, frame_height):
     return core_get_gaze_measurements(landmarks, frame_width, frame_height)
@@ -372,13 +342,52 @@ def get_head_pose(landmarks, frame_width, frame_height):
 # GAZE MAPPING
 # ==========================================
 
-def map_gaze(measurements, pose, model, neutral_yaw, neutral_pitch, extra_features=None):
+DRIFT_SETTLE_SECONDS = 1.2
+DRIFT_RECORD_SECONDS = 0.8
 
-    pose_offsets = np.array([
-        angle_difference(pose[0], neutral_yaw),
-        angle_difference(pose[1], neutral_pitch)
-    ])
-    prediction = predict_model(model, measurements, pose_offsets, extra_features)
+
+def assess_drift(errors, cell_size):
+    """Return the offset to add to the gaze and whether both targets agree on it."""
+    errors = np.asarray(errors, dtype=float)
+    correction = np.mean(errors, axis=0)
+    spread = float(np.max(np.linalg.norm(errors - correction, axis=1)))
+    return correction, spread <= cell_size * 0.5
+
+
+def draw_drift_target(screen, target, head_mode):
+    x, y = int(target[0]), int(target[1])
+    cv2.rectangle(screen, (0, 0), (SCREEN_WIDTH - 160, 76), (242, 245, 246), -1)
+    cv2.circle(screen, (x, y), 24, (0, 125, 245), 4, cv2.LINE_AA)
+    cv2.circle(screen, (x, y), 7, (0, 125, 245), -1)
+    cv2.putText(
+        screen,
+        "Face the orange target and hold still, eyes open" if head_mode
+        else "Quick check - look at the orange target",
+        (40, 50),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (35, 100, 70),
+        2,
+        cv2.LINE_AA
+    )
+
+
+def map_head(pose, neutral_yaw, neutral_pitch):
+    """Point with the head: one cell per HEAD_*_PER_CELL degrees from neutral."""
+    center_x, center_y = get_cell_center(4)
+    _, _, cell_width, cell_height = get_board_geometry()
+    # The frame is mirrored, so positive yaw is the player's left; positive pitch is down.
+    x = center_x - float(angle_difference(pose[0], neutral_yaw)) / HEAD_YAW_PER_CELL * cell_width
+    y = center_y + float(angle_difference(pose[1], neutral_pitch)) / HEAD_PITCH_PER_CELL * cell_height
+    return np.array([
+        np.clip(x, 0, SCREEN_WIDTH - 1),
+        np.clip(y, 0, SCREEN_HEIGHT - 1)
+    ], dtype=float)
+
+
+def map_gaze(measurements, model):
+
+    prediction = predict_model(model, measurements)
 
     pixel_x = prediction[0] * SCREEN_WIDTH
     pixel_y = prediction[1] * SCREEN_HEIGHT
@@ -566,17 +575,9 @@ def draw_game(
         dtype=np.uint8
     )
 
-    x1, y1, board_size, cell_size = get_board_geometry()
-
-    cv2.putText(
-        screen,
-        "EYE-CONTROLLED XO",
-        (SCREEN_WIDTH // 2 - 220, 65),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        1.1,
-        (30, 30, 30),
-        2
-    )
+    x1, y1, cell_width, cell_height = get_board_geometry()
+    symbol_size = min(cell_width, cell_height) // 4
+    active_cell = selected_cell if selected_cell is not None else get_hovered_cell(position)
 
     if paused:
         message = "PAUSED"
@@ -596,17 +597,17 @@ def draw_game(
     cv2.putText(
         screen,
         message,
-        (SCREEN_WIDTH // 2 - 150, 115),
+        (x1, 42),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.8,
+        0.9,
         (40, 80, 160),
         2
     )
 
     cv2.putText(
         screen,
-        "R: Restart   P: Pause   Q / Esc: Quit",
-        (SCREEN_WIDTH // 2 - 180, 145),
+        "R: Restart   P: Pause   C: Re-center   Q: Quit",
+        (SCREEN_WIDTH - 590, 42),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.48,
         (70, 70, 70),
@@ -620,11 +621,13 @@ def draw_game(
         row = i // 3
         col = i % 3
 
-        left = x1 + col * cell_size
-        top = y1 + row * cell_size
+        left = x1 + col * cell_width
+        top = y1 + row * cell_height
 
-        right = left + cell_size
-        bottom = top + cell_size
+        right = left + cell_width
+        bottom = top + cell_height
+        center_x = left + cell_width // 2
+        center_y = top + cell_height // 2
 
         if i == selected_cell and not paused and winner is None:
 
@@ -648,56 +651,64 @@ def draw_game(
 
         if board[i] == "X":
 
-            margin = cell_size // 4
-
-            cv2.line(
-                screen,
-                (left + margin, top + margin),
-                (right - margin, bottom - margin),
-                (210, 90, 40),
-                10,
-                cv2.LINE_AA
-            )
-
-            cv2.line(
-                screen,
-                (right - margin, top + margin),
-                (left + margin, bottom - margin),
-                (210, 90, 40),
-                10,
-                cv2.LINE_AA
-            )
+            for direction in (-1, 1):
+                cv2.line(
+                    screen,
+                    (center_x - symbol_size, center_y - direction * symbol_size),
+                    (center_x + symbol_size, center_y + direction * symbol_size),
+                    (210, 90, 40),
+                    10,
+                    cv2.LINE_AA
+                )
 
         elif board[i] == "O":
 
             cv2.circle(
                 screen,
-                (left + cell_size // 2, top + cell_size // 2),
-                cell_size // 4,
+                (center_x, center_y),
+                symbol_size,
                 (50, 150, 60),
                 10,
                 cv2.LINE_AA
             )
 
+        # Progress inside the cell, so the player need not look away.
+        if i == active_cell and board[i] == "" and not paused and winner is None:
+            closing = blink_progress > 0
+            progress = blink_progress if closing else dwell_progress
+            color = (0, 145, 205)
+            if closing:
+                color = (50, 165, 80) if blink_progress >= 1.0 else (0, 145, 245)
+            bar_length = cell_width - 80
+            cv2.rectangle(screen, (left + 40, bottom - 28), (right - 40, bottom - 16), (205, 215, 215), -1)
+            if progress > 0:
+                cv2.rectangle(
+                    screen,
+                    (left + 40, bottom - 28),
+                    (left + 40 + int(bar_length * min(progress, 1.0)), bottom - 16),
+                    color,
+                    -1
+                )
+
     # Grid
     for i in (1, 2):
 
-        coordinate = x1 + i * cell_size
+        coordinate = x1 + i * cell_width
 
         cv2.line(
             screen,
             (coordinate, y1),
-            (coordinate, y1 + board_size),
+            (coordinate, y1 + cell_height * 3),
             (40, 40, 40),
             5
         )
 
-        coordinate = y1 + i * cell_size
+        coordinate = y1 + i * cell_height
 
         cv2.line(
             screen,
             (x1, coordinate),
-            (x1 + board_size, coordinate),
+            (x1 + cell_width * 3, coordinate),
             (40, 40, 40),
             5
         )
@@ -739,71 +750,6 @@ def draw_game(
 
     draw_game_quit_button(screen)
 
-    bar_x = (SCREEN_WIDTH - 460) // 2
-    bar_width = min(460, SCREEN_WIDTH - 80)
-    dwell_label_y = SCREEN_HEIGHT - 120
-    dwell_bar_y = SCREEN_HEIGHT - 112
-    blink_label_y = SCREEN_HEIGHT - 78
-    blink_bar_y = SCREEN_HEIGHT - 70
-
-    cv2.putText(
-        screen,
-        "Gaze dwell: hold on a cell for 0.4 seconds",
-        (bar_x, dwell_label_y),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.45,
-        (60, 70, 70),
-        1,
-        cv2.LINE_AA
-    )
-    cv2.rectangle(
-        screen,
-        (bar_x, dwell_bar_y),
-        (bar_x + bar_width, dwell_bar_y + 9),
-        (205, 215, 215),
-        -1
-    )
-    if dwell_progress > 0:
-        cv2.rectangle(
-            screen,
-            (bar_x, dwell_bar_y),
-            (bar_x + int(bar_width * np.clip(dwell_progress, 0.0, 1.0)), dwell_bar_y + 9),
-            (0, 145, 205),
-            -1
-        )
-
-    blink_label = (
-        "Long blink: hold 1 second after game over to restart"
-        if winner is not None
-        else "Blink to select: close until the bar turns green, then reopen"
-    )
-    cv2.putText(
-        screen,
-        blink_label,
-        (bar_x, blink_label_y),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.45,
-        (60, 70, 70),
-        1,
-        cv2.LINE_AA
-    )
-    cv2.rectangle(
-        screen,
-        (bar_x, blink_bar_y),
-        (bar_x + bar_width, blink_bar_y + 9),
-        (205, 215, 215),
-        -1
-    )
-    if blink_progress > 0:
-        blink_color = (50, 165, 80) if blink_progress >= 1.0 else (0, 145, 245)
-        cv2.rectangle(
-            screen,
-            (bar_x, blink_bar_y),
-            (bar_x + int(bar_width * np.clip(blink_progress, 0.0, 1.0)), blink_bar_y + 9),
-            blink_color,
-            -1
-        )
-
     if not face_detected:
         status = "FACE NOT DETECTED - INPUT PAUSED"
 
@@ -811,18 +757,18 @@ def draw_game(
         status = "Keep eyes open and face forward while tracking initializes"
 
     elif winner is not None:
-        status = "Keep holding until the blink bar fills, then reopen to restart"
+        status = "Close your eyes for 1 second, then open them to play again"
 
     elif blink_closed:
-        status = "Keep holding until the blink bar turns green, then reopen"
+        status = "Keep holding until the bar turns green, then open your eyes"
 
     else:
-        status = "Hold gaze until dwell bar fills; blink bar confirms selection"
+        status = "Point at a square until its bar fills, then blink slowly to play it"
 
     cv2.putText(
         screen,
         status,
-        (25, SCREEN_HEIGHT - 22),
+        (x1, 70),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.5,
         (70, 70, 70),
@@ -880,7 +826,7 @@ def draw_difficulty_screen(candidate, progress, position=None):
     )
     cv2.putText(
         screen,
-        "Look at an option until its bar fills, then blink to choose",
+        "Point at an option until its bar fills, then blink to choose",
         (SCREEN_WIDTH // 2 - 315, SCREEN_HEIGHT // 2 - 145),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.55,
@@ -960,22 +906,29 @@ def main(seed=None, verbose=False):
         print(f"ERROR: Could not start calibration: {error}")
         return
 
-    if calibration_result.returncode != 0:
+    head_mode = calibration_result.returncode == HEAD_MODE_EXIT_CODE
+    if calibration_result.returncode != 0 and not head_mode:
         print("Calibration did not complete. The game will not start.")
         return
 
-    try:
-        pose_settings = load_pose_correction()
-        gaze_bias = np.asarray(pose_settings.get("gaze_bias_px", [0.0, 0.0]), dtype=float)
-        if gaze_bias.shape != (2,) or not np.all(np.isfinite(gaze_bias)):
-            gaze_bias = np.zeros(2)
-        gaze_model = train_calibration(pose_settings)
-        yaw_coefficient = pose_settings["yaw_coefficient"]
-        pitch_coefficient = pose_settings["pitch_coefficient"]
+    gaze_bias = np.zeros(2)
+    if head_mode:
+        # The launch check below records the neutral pose; blinks self-calibrate.
+        pose_settings = {"neutral_yaw": 0.0, "neutral_pitch": 0.0}
+        gaze_model = None
+    else:
+        try:
+            pose_settings = load_pose_correction()
+            saved_bias = np.asarray(pose_settings.get("gaze_bias_px", [0.0, 0.0]), dtype=float)
+            if saved_bias.shape == (2,) and np.all(np.isfinite(saved_bias)):
+                gaze_bias = saved_bias
+            gaze_model = train_calibration()
+            yaw_coefficient = pose_settings["yaw_coefficient"]
+            pitch_coefficient = pose_settings["pitch_coefficient"]
 
-    except (FileNotFoundError, ValueError, OSError) as error:
-        print(f"ERROR: {error}")
-        return
+        except (FileNotFoundError, ValueError, OSError) as error:
+            print(f"ERROR: {error}")
+            return
 
     cap = LatestFrameCamera(0, 1280, 720)
 
@@ -1013,10 +966,11 @@ def main(seed=None, verbose=False):
     print("-----------------")
     print("Player X: You")
     print("Player O: Computer")
-    print("Look at a cell, hold briefly, then blink.")
+    print("Control: " + ("head" if head_mode else "eyes"))
+    print("Point at a cell, hold briefly, then blink.")
     print("Mouse movement: DISABLED")
     print("Mouse clicking: DISABLED")
-    print("R: Restart | P: Pause | Q/Escape or click Quit: Quit")
+    print("R: Restart | P: Pause | C: Re-center | Q/Escape or click Quit: Quit")
 
     blink_detector = BlinkDetector(pose_settings)
     ai_rng = random.Random(seed)
@@ -1028,16 +982,19 @@ def main(seed=None, verbose=False):
     neutral_yaw = pose_settings["neutral_yaw"]
     neutral_pitch = pose_settings["neutral_pitch"]
     start_time = time.monotonic()
-    drift_recheck_due = False
+    # Re-center at launch: the player has moved since the dots were recorded.
+    drift_recheck_due = True
     drift_recheck_active = False
     drift_recheck_phase = 0
     drift_recheck_start = None
     drift_recheck_errors = []
-    drift_recheck_sampled = False
+    drift_recheck_samples = []
     drift_recheck_targets = [
         (get_cell_center(4)[0], get_cell_center(4)[1]),
         (get_cell_center(8)[0], get_cell_center(8)[1])
     ]
+    if head_mode:
+        drift_recheck_targets = drift_recheck_targets[:1]
     last_drift_recheck = time.monotonic()
 
     last_position = None
@@ -1046,6 +1003,7 @@ def main(seed=None, verbose=False):
     selected_cell = None
     candidate_cell = None
     candidate_start = None
+    lock_left_at = None
     difficulty = None
     difficulty_candidate = None
     difficulty_candidate_start = None
@@ -1102,13 +1060,11 @@ def main(seed=None, verbose=False):
                 selected_cell_before_frame = selected_cell
                 blink_was_closed = blink_detector.closed_start is not None
 
-                eye_ratio = None
-
                 if result.face_landmarks:
 
                     landmarks = result.face_landmarks[0]
 
-                    blink_event, long_blink_event, blink_closed, eye_ratio = (
+                    blink_event, long_blink_event, blink_closed, _ = (
                         blink_detector.update(landmarks)
                     )
                     blink_started = (
@@ -1133,40 +1089,21 @@ def main(seed=None, verbose=False):
 
                             yaw, pitch, roll = pose
 
-                            vertical_features = get_vertical_eye_features(landmarks)
-                            raw_position = map_gaze(
-                                measurements,
-                                pose,
-                                gaze_model,
-                                neutral_yaw,
-                                neutral_pitch,
-                                vertical_features
-                            )
-
-                            corrected_position = raw_position.copy()
-
-                            if (
-                                not gaze_model["kind"].endswith("_pose")
-                                and
-                                USE_YAW_COMPENSATION
-                                and neutral_yaw is not None
-                            ):
-
-                                corrected_position[0] -= (
-                                    yaw_coefficient *
-                                    angle_difference(yaw, neutral_yaw)
-                                )
-
-                            if (
-                                not gaze_model["kind"].endswith("_pose")
-                                and neutral_pitch is not None
-                            ):
+                            if head_mode:
+                                corrected_position = map_head(pose, neutral_yaw, neutral_pitch)
+                            else:
+                                corrected_position = map_gaze(measurements, gaze_model)
+                                if USE_YAW_COMPENSATION:
+                                    corrected_position[0] -= (
+                                        yaw_coefficient *
+                                        angle_difference(yaw, neutral_yaw)
+                                    )
                                 corrected_position[1] -= (
                                     pitch_coefficient *
                                     angle_difference(pitch, neutral_pitch)
                                 )
 
-                            corrected_position -= gaze_bias
+                            corrected_position += gaze_bias
                             last_position = gaze_filter.update(
                                 corrected_position,
                                 time.monotonic()
@@ -1184,41 +1121,60 @@ def main(seed=None, verbose=False):
                                 drift_recheck_phase = 0
                                 drift_recheck_start = time.monotonic()
                                 drift_recheck_errors = []
+                                drift_recheck_samples = []
                                 drift_recheck_due = False
 
                             if drift_recheck_active:
                                 elapsed_recheck = time.monotonic() - drift_recheck_start
-                                if elapsed_recheck >= 0.5 and not drift_recheck_sampled:
-                                    target = np.asarray(drift_recheck_targets[drift_recheck_phase])
-                                    drift_recheck_errors.append(target - last_position)
-                                    drift_recheck_sampled = True
-                                    if drift_recheck_phase == 0:
-                                        drift_recheck_phase = 1
-                                        drift_recheck_start = time.monotonic()
-                                        drift_recheck_sampled = False
-                                    else:
-                                        error_median = np.median(
-                                            np.asarray(drift_recheck_errors),
-                                            axis=0
-                                        )
-                                        gaze_bias += error_median
+                                target = np.asarray(drift_recheck_targets[drift_recheck_phase])
+                                if elapsed_recheck >= DRIFT_SETTLE_SECONDS:
+                                    drift_recheck_samples.append(
+                                        pose[:2] if head_mode else target - last_position
+                                    )
+                                if (
+                                    elapsed_recheck >= DRIFT_SETTLE_SECONDS + DRIFT_RECORD_SECONDS
+                                    and len(drift_recheck_samples) >= 10
+                                ):
+                                    drift_recheck_errors.append(
+                                        np.median(np.asarray(drift_recheck_samples), axis=0)
+                                    )
+                                    drift_recheck_samples = []
+                                    drift_recheck_phase += 1
+                                    drift_recheck_start = time.monotonic()
+                                    if drift_recheck_phase == len(drift_recheck_targets):
                                         drift_recheck_active = False
                                         drift_recheck_phase = 0
-                                        drift_recheck_errors = []
-                                        pose_settings["gaze_bias_px"] = gaze_bias.tolist()
-                                        try:
-                                            with open(POSE_CORRECTION_FILE, "w", encoding="utf-8") as profile_file:
-                                                json.dump(pose_settings, profile_file, indent=2)
-                                        except OSError:
-                                            pass
-                                        logging.getLogger("eye_controlled_xo").info(
-                                            "Drift recheck updated bias: (%.1f, %.1f) px",
-                                            gaze_bias[0],
-                                            gaze_bias[1]
-                                        )
+                                        if head_mode:
+                                            neutral_yaw, neutral_pitch = drift_recheck_errors[0]
+                                            gaze_filter.reset()
+                                            print(
+                                                f"Head centered at yaw {neutral_yaw:.1f}, "
+                                                f"pitch {neutral_pitch:.1f}"
+                                            )
+                                        else:
+                                            correction, consistent = assess_drift(
+                                                drift_recheck_errors,
+                                                get_board_geometry()[3]
+                                            )
+                                            if consistent:
+                                                gaze_bias = gaze_bias + correction
+                                                gaze_filter.reset()
+                                            print(
+                                                f"Drift check {'applied' if consistent else 'ignored'}: "
+                                                f"center error ({drift_recheck_errors[0][0]:.0f}, "
+                                                f"{drift_recheck_errors[0][1]:.0f}) px, "
+                                                f"corner error ({drift_recheck_errors[1][0]:.0f}, "
+                                                f"{drift_recheck_errors[1][1]:.0f}) px"
+                                            )
 
                     elif blink_closed:
                         face_detected = True
+
+                    if drift_recheck_active:
+                        # Looking at the check target must not play a move.
+                        candidate_cell = None
+                        candidate_start = None
+                        selected_cell = None
 
                     tracking_ready = (
                         blink_ready
@@ -1279,7 +1235,16 @@ def main(seed=None, verbose=False):
                         now = time.monotonic()
 
                         if selected_cell is not None:
-                            pass
+                            # Leaving the cell briefly (e.g. as a blink starts) keeps the lock.
+                            if current_cell == selected_cell:
+                                lock_left_at = None
+                            elif lock_left_at is None:
+                                lock_left_at = now
+                            elif now - lock_left_at >= LOCK_RELEASE_TIME:
+                                selected_cell = None
+                                candidate_cell = None
+                                candidate_start = None
+                                lock_left_at = None
 
                         elif current_cell is None or board[current_cell] != "":
 
@@ -1304,6 +1269,9 @@ def main(seed=None, verbose=False):
                                         f"gaze=({last_position[0]:.0f}, "
                                         f"{last_position[1]:.0f})"
                                     )
+
+                    if blink_closed or selected_cell is None:
+                        lock_left_at = None
 
                     # Blink confirms the previously selected cell.
                     if (
@@ -1383,6 +1351,7 @@ def main(seed=None, verbose=False):
                         face_detected
                         and tracking_ready
                         and not blink_closed
+                        and not drift_recheck_active
                     ):
                         hovered_difficulty = get_difficulty_option(last_position)
                         now = time.monotonic()
@@ -1416,6 +1385,9 @@ def main(seed=None, verbose=False):
                         difficulty_progress,
                         last_position
                     )
+                    if drift_recheck_active:
+                        screen[:] = (242, 245, 246)
+                        draw_drift_target(screen, drift_recheck_targets[drift_recheck_phase], head_mode)
                     if difficulty is not None:
                         cv2.putText(
                             screen,
@@ -1431,6 +1403,8 @@ def main(seed=None, verbose=False):
                     key = cv2.waitKey(1) & 0xFF
                     if key in (ord("q"), ord("Q"), 27) or game_ui_state["quit"]:
                         break
+                    if key in (ord("c"), ord("C")):
+                        drift_recheck_due = True
                     continue
 
                 if blink_closed and frozen_position is None:
@@ -1495,10 +1469,7 @@ def main(seed=None, verbose=False):
                     )
 
                 if drift_recheck_active:
-                    target_x, target_y = drift_recheck_targets[drift_recheck_phase]
-                    cv2.circle(screen, (int(target_x), int(target_y)), 24, (0, 125, 245), 4, cv2.LINE_AA)
-                    cv2.circle(screen, (int(target_x), int(target_y)), 7, (0, 125, 245), -1)
-                    cv2.putText(screen, "Drift recheck - look at the target", (40, 180), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (35, 100, 70), 2, cv2.LINE_AA)
+                    draw_drift_target(screen, drift_recheck_targets[drift_recheck_phase], head_mode)
 
                 cv2.imshow(WINDOW_NAME, screen)
 
@@ -1518,6 +1489,10 @@ def main(seed=None, verbose=False):
                     gaze_filter.reset()
 
                     print("Game restarted.")
+
+                elif key in (ord("c"), ord("C")):
+
+                    drift_recheck_due = True
 
                 elif key in (ord("p"), ord("P")):
 

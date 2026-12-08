@@ -5,15 +5,17 @@ import numpy as np
 import time
 import os
 import json
-import argparse
-import logging
 from pathlib import Path
 from camera import LatestFrameCamera
 from gaze_config import (
     DEFAULT_YAW_COEFFICIENT,
     EYE_OPEN_RATIO_MIN,
     EYE_OPEN_THRESHOLD_RATIO,
+    HEAD_MODE_EXIT_CODE,
     HEAD_STILL_TOLERANCE,
+    MAX_FACE_WIDTH_RATIO,
+    MIN_FACE_WIDTH_RATIO,
+    MIN_FRAME_BRIGHTNESS,
     MIN_TARGET_SAMPLES,
     OUTLIER_MAD_SCALE,
 )
@@ -21,16 +23,13 @@ from gaze_model import predict_model, select_gaze_model
 from gaze_core import (
     LEFT_EYE,
     LEFT_IRIS,
-    LEFT_CORNERS,
     RIGHT_EYE,
     RIGHT_IRIS,
-    RIGHT_CORNERS,
     SCREEN_HEIGHT,
     SCREEN_WIDTH,
     angle_difference,
     circular_mean_angle,
     get_eye_ratios as core_get_eye_ratios,
-    get_vertical_eye_features,
     get_board_geometry,
     get_eye_measurements as core_get_eye_measurements,
     get_head_pose as core_get_head_pose,
@@ -52,17 +51,13 @@ PREFERRED_TARGET_SAMPLES = 30
 RETRY_TARGET_SAMPLES = 20
 MIN_ACCEPTABLE_TARGET_SAMPLES = 12
 MAX_TARGET_ATTEMPTS = 3
+MAX_REALIGN_SECONDS = 20
 EYE_CHECK_SECONDS = 3
 NEUTRAL_SECONDS = 3
 POSE_TEST_SECONDS = 7
-TRANSITION_SEGMENT_SECONDS = 1.3
-TRANSITION_SEGMENTS = 6
 MIN_POSE_SAMPLES = 30
 MIN_YAW_RANGE = 6.0
 MIN_PITCH_RANGE = 5.0
-MIN_FRAME_BRIGHTNESS = 48.0
-MIN_FACE_WIDTH_RATIO = 0.20
-MAX_FACE_WIDTH_RATIO = 0.72
 
 QUIT_BUTTON_RECT = (SCREEN_WIDTH - 145, 22, 115, 48)
 
@@ -72,26 +67,22 @@ def get_board_target_geometry():
 
 def build_board_targets():
 
-    x1, y1, board_size, cell_size = get_board_target_geometry()
+    x1, y1, cell_width, cell_height = get_board_target_geometry()
 
-    columns = 5
-    rows = 3
-    targets = []
-    for row in range(rows):
-        for column in range(columns):
-            center_x = x1 + (column + 0.5) * board_size / columns
-            center_y = y1 + (row + 0.5) * board_size / rows
-            targets.append((
-                f"Row {row + 1}, point {column + 1}",
-                center_x / SCREEN_WIDTH,
-                center_y / SCREEN_HEIGHT
-            ))
-
-    return targets
+    # One target per XO cell, in the same order as the board cells.
+    return [
+        (
+            f"Row {row + 1}, point {column + 1}",
+            (x1 + (column + 0.5) * cell_width) / SCREEN_WIDTH,
+            (y1 + (row + 0.5) * cell_height) / SCREEN_HEIGHT
+        )
+        for row in range(3)
+        for column in range(3)
+    ]
 
 
 TARGETS = build_board_targets()
-BOARD_CENTER_TARGET = (TARGETS[7][1], TARGETS[7][2])
+BOARD_CENTER_TARGET = (TARGETS[4][1], TARGETS[4][2])
 
 # ==========================================
 # EYE MEASUREMENTS
@@ -152,6 +143,20 @@ def filter_calibration_outliers(samples):
         axis=1
     )
     return values[inlier_mask]
+
+
+def get_head_guidance(pose, neutral_yaw, neutral_pitch):
+    """Return how to get back to the neutral pose, or None when within tolerance."""
+    yaw_offset = float(angle_difference(pose[0], neutral_yaw))
+    pitch_offset = float(angle_difference(pose[1], neutral_pitch))
+    if max(abs(yaw_offset), abs(pitch_offset)) <= HEAD_STILL_TOLERANCE:
+        return None
+    # The camera frame is mirrored, so positive yaw is the player's own left.
+    if abs(yaw_offset) >= abs(pitch_offset):
+        action = "Turn head right" if yaw_offset > 0 else "Turn head left"
+        return f"{action} | {abs(yaw_offset):.0f} deg off"
+    action = "Lift chin" if pitch_offset > 0 else "Lower chin"
+    return f"{action} | {abs(pitch_offset):.0f} deg off"
 
 
 def target_sample_policy(sample_count, attempt):
@@ -266,6 +271,16 @@ def handle_calibration_click(event, x, y, flags, state):
             state["start"] = True
             state["mode"] = "reuse"
 
+    head_rect = state.get("head_rect")
+    if head_rect is not None:
+        head_x, head_y, head_width, head_height = head_rect
+        if (
+            head_x <= x <= head_x + head_width
+            and head_y <= y <= head_y + head_height
+        ):
+            state["start"] = True
+            state["mode"] = "head"
+
 
 def get_head_pose(landmarks, frame_width, frame_height):
     pose = core_get_head_pose(landmarks, frame_width, frame_height)
@@ -287,10 +302,6 @@ def draw_camera_preview(screen, frame, landmarks, origin, size):
         preview = cv2.resize(frame, size)
 
         if landmarks:
-            frame_height, frame_width = frame.shape[:2]
-            scale_x = preview_width / frame_width
-            scale_y = preview_height / frame_height
-
             for eye_indices, iris_indices in (
                 (LEFT_EYE, LEFT_IRIS),
                 (RIGHT_EYE, RIGHT_IRIS)
@@ -339,7 +350,8 @@ def draw_welcome_screen(
     button_rect,
     ready,
     reuse_rect=None,
-    reuse_available=False
+    reuse_available=False,
+    head_rect=None
 ):
 
     screen = np.full(
@@ -351,23 +363,30 @@ def draw_welcome_screen(
 
     draw_text(screen, "EYE-CONTROLLED XO", 70, 120, 1.15, (30, 45, 50))
     draw_text(screen, "Welcome", 70, 205, 0.9, (40, 90, 110))
-    draw_text(screen, "Calibrate your eyes before the game starts.", 70, 270, 0.66, (45, 55, 60))
-    draw_text(screen, "Follow the gaze grid and movement target", 70, 315, 0.62, (45, 55, 60))
-    draw_text(screen, "while you slowly turn and tilt your head.", 70, 355, 0.62, (45, 55, 60))
+    draw_text(screen, "Head mode: turn your head to aim. No calibration.", 70, 270, 0.62, (45, 55, 60))
+    draw_text(screen, "Eye mode: aim with your eyes. Less accurate, about 75 seconds of setup.", 70, 310, 0.55, (45, 55, 60))
+
+    if head_rect is not None:
+        hx, hy, hw, hh = head_rect
+        head_color = (150, 95, 30) if ready else (135, 145, 145)
+        cv2.rectangle(screen, (hx, hy), (hx + hw, hy + hh), head_color, -1)
+        cv2.rectangle(screen, (hx, hy), (hx + hw, hy + hh), (110, 65, 20), 2)
+        head_label = "HEAD MODE - MOST RELIABLE (H)" if ready else "CENTER FACE TO START"
+        draw_text(screen, head_label, hx + 25, hy + hh // 2 + 10, 0.7)
 
     button_color = (45, 125, 95) if ready else (135, 145, 145)
     cv2.rectangle(screen, (x, y), (x + width, y + height), button_color, -1)
     cv2.rectangle(screen, (x, y), (x + width, y + height), (30, 90, 70), 2)
-    button_label = "FULL RECALIBRATION" if ready else "CENTER FACE TO START"
+    button_label = "EYE MODE (SPACE)" if ready else "CENTER FACE TO START"
     draw_text(screen, button_label, x + 25, y + height // 2 + 10, 0.65)
     if reuse_rect is not None:
         rx, ry, rw, rh = reuse_rect
         reuse_color = (45, 125, 95) if ready and reuse_available else (135, 145, 145)
         cv2.rectangle(screen, (rx, ry), (rx + rw, ry + rh), reuse_color, -1)
         cv2.rectangle(screen, (rx, ry), (rx + rw, ry + rh), (30, 90, 70), 2)
-        reuse_label = "REUSE + VERIFY" if reuse_available else "NO SAVED PROFILE"
+        reuse_label = "EYE MODE, REUSE (V)" if reuse_available else "NO SAVED PROFILE"
         draw_text(screen, reuse_label, rx + 25, ry + rh // 2 + 10, 0.62)
-    draw_text(screen, "Click an option or press SPACE for full calibration", x, y + height + 42, 0.48, (65, 75, 80))
+    draw_text(screen, "Click an option or press its key", x, y + height + 42, 0.48, (65, 75, 80))
     draw_text(screen, status, 70, SCREEN_HEIGHT - 95, 0.6, (35, 100, 70))
 
     preview_size = (min(620, SCREEN_WIDTH // 3), min(350, SCREEN_HEIGHT // 3))
@@ -485,7 +504,7 @@ def wait_for_start(cap, landmarker, window_name, ui_state):
 
         quality_message = get_camera_quality_message(frame, landmarks)
         ready = measurements is not None and quality_message is None
-        status = quality_message or "Eyes and irises detected. Ready to calibrate."
+        status = quality_message or "Eyes and irises detected. Ready to start."
 
         screen = draw_welcome_screen(
             frame,
@@ -494,7 +513,8 @@ def wait_for_start(cap, landmarker, window_name, ui_state):
             button_rect,
             ready,
             reuse_rect,
-            reuse_available
+            reuse_available,
+            ui_state.get("head_rect")
         )
         cv2.imshow(window_name, screen)
         key = cv2.waitKey(1) & 0xFF
@@ -508,6 +528,10 @@ def wait_for_start(cap, landmarker, window_name, ui_state):
             if ready:
                 return timestamp_ms, "full"
             print("Start is available when both eyes and irises are visible.")
+
+        if key in (ord("h"), ord("H")):
+            ui_state["start"] = True
+            ui_state["mode"] = "head"
 
         if key in (ord("v"), ord("V")) and reuse_available:
             ui_state["start"] = True
@@ -565,7 +589,7 @@ def run_eye_check_stage(cap, landmarker, window_name, timestamp_ms, ui_state):
 
         progress = min(1.0, elapsed / EYE_CHECK_SECONDS)
         screen = draw_stage_screen(
-            "STEP 1 OF 6  |  EYE AND IRIS CHECK",
+            "STEP 1 OF 5  |  EYE AND IRIS CHECK",
             "Look at the center mark. Keep both eyes open and your head still.",
             status,
             progress,
@@ -625,7 +649,7 @@ def collect_neutral_pose(cap, landmarker, window_name, timestamp_ms, ui_state):
             status = f"Neutral pose samples: {len(pose_samples)}"
 
         screen = draw_stage_screen(
-            "STEP 2 OF 6  |  NEUTRAL HEAD POSE",
+            "STEP 2 OF 5  |  NEUTRAL HEAD POSE",
             "Look at the center mark. Face forward and sit comfortably.",
             status,
             min(1.0, elapsed / NEUTRAL_SECONDS),
@@ -648,127 +672,24 @@ def collect_neutral_pose(cap, landmarker, window_name, timestamp_ms, ui_state):
             )
 
 
-def collect_transition_test(
-    cap,
-    landmarker,
-    window_name,
-    timestamp_ms,
-    gaze_coefficients,
-    eye_close_thresholds,
-    ui_state
-):
-
-    left_target = TARGETS[5][1:]
-    right_target = TARGETS[9][1:]
-    target_sequence = [left_target, right_target] * (TRANSITION_SEGMENTS // 2)
-    response_times = []
-    valid_samples = 0
-    _, _, _, cell_size = get_board_target_geometry()
-    tolerance = cell_size * 0.32
-
-    for segment_index, target in enumerate(target_sequence):
-        segment_start = time.monotonic()
-        settled_frames = 0
-        response_time = None
-
-        while time.monotonic() - segment_start < TRANSITION_SEGMENT_SECONDS:
-            elapsed = time.monotonic() - segment_start
-            frame, landmarks, timestamp_ms = read_camera_result(
-                cap,
-                landmarker,
-                timestamp_ms
-            )
-
-            pointer = None
-            quality_message = get_camera_quality_message(frame, landmarks)
-            if frame is not None and landmarks is not None and quality_message is None:
-                frame_height, frame_width = frame.shape[:2]
-                measurements = get_eye_measurements(
-                    landmarks,
-                    frame_width,
-                    frame_height
-                )
-                ratios = get_eye_ratios(landmarks)
-                if (
-                    measurements is not None
-                    and ratios is not None
-                    and all(
-                        ratios[index] >= eye_close_thresholds[index]
-                        for index in range(2)
-                    )
-                ):
-                    feature = np.array([1.0, *measurements[2]])
-                    prediction = feature @ gaze_coefficients
-                    pointer = np.array([
-                        prediction[0] * SCREEN_WIDTH,
-                        prediction[1] * SCREEN_HEIGHT
-                    ])
-                    valid_samples += 1
-
-            if pointer is not None:
-                target_pixels = np.array([
-                    target[0] * SCREEN_WIDTH,
-                    target[1] * SCREEN_HEIGHT
-                ])
-                if np.linalg.norm(pointer - target_pixels) <= tolerance:
-                    settled_frames += 1
-                    if settled_frames >= 4 and response_time is None:
-                        response_time = elapsed
-                        response_times.append(response_time)
-                else:
-                    settled_frames = 0
-
-            if quality_message is not None:
-                status = quality_message
-            elif response_time is not None:
-                status = f"Target response: {response_time * 1000:.0f} ms"
-            else:
-                status = f"Following transition {segment_index + 1}/{TRANSITION_SEGMENTS}"
-
-            progress = (
-                segment_index + elapsed / TRANSITION_SEGMENT_SECONDS
-            ) / TRANSITION_SEGMENTS
-            screen = draw_stage_screen(
-                "STEP 4 OF 6  |  EYE MOVEMENT RESPONSE",
-                "Follow the target as it switches between left and right points. Keep your head still.",
-                status,
-                progress,
-                frame,
-                landmarks,
-                target
-            )
-            cv2.imshow(window_name, screen)
-            key = cv2.waitKey(1) & 0xFF
-
-            if key in (ord("q"), ord("Q"), 27) or ui_state["quit"]:
-                return None, valid_samples, response_times, timestamp_ms, True
-
-    median_response = (
-        float(np.median(response_times))
-        if response_times
-        else None
-    )
-    return median_response, valid_samples, response_times, timestamp_ms, False
-
-
 def collect_pose_correction(
     cap,
     landmarker,
     window_name,
     timestamp_ms,
-    gaze_coefficients,
+    gaze_model,
     movement,
     ui_state
 ):
 
     if movement == "yaw":
-        title = "STEP 5 OF 6  |  HEAD LEFT AND RIGHT"
+        title = "STEP 4 OF 5  |  HEAD LEFT AND RIGHT"
         instruction = "Keep eyes on center. Slowly turn your head left and right."
         pose_column = 0
         gaze_column = 2
         minimum_range = MIN_YAW_RANGE
     else:
-        title = "STEP 6 OF 6  |  HEAD UP AND DOWN"
+        title = "STEP 5 OF 5  |  HEAD UP AND DOWN"
         instruction = "Keep eyes on center. Slowly tilt your head up and down."
         pose_column = 1
         gaze_column = 3
@@ -803,8 +724,10 @@ def collect_pose_correction(
                     and pose is not None
                     and quality_message is None
                 ):
-                    feature = np.array([1.0, *measurements[2]])
-                    gaze = feature @ gaze_coefficients
+                    gaze = predict_model(
+                        gaze_model,
+                        measurements[2]
+                    )
                     samples.append([
                         pose[0],
                         pose[1],
@@ -887,32 +810,35 @@ def assess_verification(errors, cell_size):
     return acceptable, bias, spread
 
 
+def fit_gaze_model(calibration):
+    """Fit the same model the game uses."""
+    model, _ = select_gaze_model(
+        calibration[:, 2:4],
+        calibration[:, :2],
+        (SCREEN_WIDTH, SCREEN_HEIGHT),
+        get_board_target_geometry()[3]
+    )
+    return model
+
+
 def verify_saved_calibration(cap, landmarker, window_name, timestamp_ms, ui_state):
 
     try:
         calibration = np.load(OUTPUT_FILE, allow_pickle=False)
         with open(POSE_CORRECTION_FILE, "r", encoding="utf-8") as profile_file:
             pose_profile = json.load(profile_file)
-        if calibration.shape not in ((len(TARGETS), 16), (len(TARGETS), 20)):
+        if calibration.shape != (len(TARGETS), 16):
             raise ValueError("Saved profile uses an older calibration format.")
+        if not np.allclose(calibration[:, :2], [target[1:] for target in TARGETS]):
+            raise ValueError("Saved profile was made for a different board layout.")
 
         neutral_yaw = float(pose_profile["neutral_yaw"])
         neutral_pitch = float(pose_profile["neutral_pitch"])
-        measurements = calibration[:, 2:4]
-        targets = calibration[:, :2]
-        pose_offsets = np.column_stack((
-            angle_difference(calibration[:, 14], neutral_yaw),
-            angle_difference(calibration[:, 15], neutral_pitch)
-        ))
-        extra_features = calibration[:, 16:20] if calibration.shape[1] == 20 else None
-        model, _ = select_gaze_model(
-            measurements,
-            targets,
-            pose_offsets,
-            (SCREEN_WIDTH, SCREEN_HEIGHT),
-            get_board_target_geometry()[3],
-            extra_features
-        )
+        head_coefficients = np.array([
+            float(pose_profile["yaw_coefficient"]),
+            float(pose_profile["pitch_coefficient"])
+        ])
+        model = fit_gaze_model(calibration)
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"Saved profile cannot be reused: {error}")
         return False, timestamp_ms, False
@@ -924,7 +850,7 @@ def verify_saved_calibration(cap, landmarker, window_name, timestamp_ms, ui_stat
     if eye_thresholds.shape != (2,):
         return False, timestamp_ms, False
 
-    target_indices = (7, 14)
+    target_indices = (4, 8)
     target_errors = []
     target_names = ("center", "opposite corner")
     settle_seconds = 1.0
@@ -967,12 +893,11 @@ def verify_saved_calibration(cap, landmarker, window_name, timestamp_ms, ui_stat
                             angle_difference(pose[0], neutral_yaw),
                             angle_difference(pose[1], neutral_pitch)
                         ])
-                        live_extra = get_vertical_eye_features(landmarks)
-                        prediction = predict_model(model, measurements, pose_offsets, live_extra)
+                        prediction = predict_model(model, measurements)
                         pixel_position = prediction * np.array([
                             SCREEN_WIDTH,
                             SCREEN_HEIGHT
-                        ])
+                        ]) - head_coefficients * pose_offsets
                         errors.append(target_pixels - pixel_position)
 
             if quality_message is not None:
@@ -1068,6 +993,7 @@ def main():
     ui_state = {
         "start_rect": (70, SCREEN_HEIGHT - 245, 330, 68),
         "reuse_rect": (420, SCREEN_HEIGHT - 245, 330, 68),
+        "head_rect": (70, SCREEN_HEIGHT - 345, 680, 76),
         "reuse_available": os.path.exists(OUTPUT_FILE) and os.path.exists(POSE_CORRECTION_FILE),
         "mode": "full",
         "start": False,
@@ -1079,7 +1005,7 @@ def main():
         ui_state
     )
 
-    print("Calibration window ready. Press SPACE to start or Q to quit.")
+    print("Start screen ready. H: head mode, SPACE: eye mode, Q: quit.")
 
     calibration_data = []
     pose_correction = None
@@ -1101,6 +1027,10 @@ def main():
                 return False
 
             timestamp_ms, start_mode = start_result
+
+            if start_mode == "head":
+                print("Head mode selected.")
+                return "head"
 
             if start_mode == "reuse":
                 verified, timestamp_ms, cancelled = verify_saved_calibration(
@@ -1160,8 +1090,10 @@ def main():
                 print("======================================")
 
                 samples = []
+                rejections = {}
 
                 target_start = time.monotonic()
+                realign_deadline = target_start + MAX_REALIGN_SECONDS
 
                 total_duration = (
                     SETTLE_SECONDS + RECORD_SECONDS
@@ -1194,9 +1126,17 @@ def main():
                         ratios = get_eye_ratios(face)
                         pose = get_head_pose(face, frame_width, frame_height)
 
+                    guidance = None
+                    if pose is not None:
+                        guidance = get_head_guidance(pose, neutral_yaw, neutral_pitch)
+
                     if elapsed < SETTLE_SECONDS:
                         status = f"Get ready: {SETTLE_SECONDS - elapsed:.1f}s"
                         progress = 0.0
+                        if guidance is not None and time.monotonic() < realign_deadline:
+                            # Wait for the head to return instead of wasting an attempt.
+                            target_start = time.monotonic()
+                            status = guidance
                     else:
                         recording_elapsed = elapsed - SETTLE_SECONDS
                         progress = recording_elapsed / RECORD_SECONDS
@@ -1210,17 +1150,11 @@ def main():
                             for index in range(2)
                         ):
                             status = f"Blink ignored | valid: {len(samples)}"
-                        elif pose is None or (
-                            abs(angle_difference(pose[0], neutral_yaw)) > HEAD_STILL_TOLERANCE
-                            or abs(angle_difference(pose[1], neutral_pitch)) > HEAD_STILL_TOLERANCE
-                        ):
-                            status = f"Keep head still | valid: {len(samples)}"
+                        elif pose is None or guidance is not None:
+                            status = f"{guidance or 'Head pose unavailable'} | valid: {len(samples)}"
                         else:
                             status = f"Recording stable frames | valid: {len(samples)}"
                             left, right, average = measurements
-                            vertical_features = get_vertical_eye_features(face)
-                            if vertical_features is None:
-                                continue
                             samples.append([
                                 left[0],
                                 left[1],
@@ -1229,15 +1163,18 @@ def main():
                                 average[0],
                                 average[1],
                                 pose[0],
-                                pose[1],
-                                *vertical_features
+                                pose[1]
                             ])
+
+                        if not status.startswith("Recording"):
+                            reason = status.split(" | ")[0]
+                            rejections[reason] = rejections.get(reason, 0) + 1
 
                     if attempt > 1:
                         status = f"Attempt {attempt}/{MAX_TARGET_ATTEMPTS}: {status}"
 
                     screen = draw_stage_screen(
-                        f"STEP 3 OF 6  |  TARGET {target_index + 1}/{len(TARGETS)}: {name.upper()}",
+                        f"STEP 3 OF 5  |  TARGET {target_index + 1}/{len(TARGETS)}: {name.upper()}",
                         "Look at the target using only your eyes. Keep your head facing forward.",
                         status,
                         progress,
@@ -1245,6 +1182,16 @@ def main():
                         face,
                         (target_x, target_y)
                     )
+                    if guidance is not None:
+                        # Beside the dot, so the player need not look away to read it.
+                        draw_text(
+                            screen,
+                            guidance.split(" | ")[0],
+                            int(target_x * SCREEN_WIDTH) - 85,
+                            int(target_y * SCREEN_HEIGHT) + (65 if target_y < 0.7 else -50),
+                            0.7,
+                            (30, 30, 200)
+                        )
 
                     cv2.imshow(window_name, screen)
 
@@ -1262,6 +1209,7 @@ def main():
                 if not accepted:
                     message = (
                         f"Only {len(samples)} valid samples on attempt {attempt}/{MAX_TARGET_ATTEMPTS}."
+                        f" Rejected frames: {rejections}."
                     )
                     if attempt >= MAX_TARGET_ATTEMPTS:
                         print(message + " Calibration stopped: not enough stable samples.")
@@ -1316,7 +1264,6 @@ def main():
 
                 right_x_std = np.std(samples[:, 2])
                 right_y_std = np.std(samples[:, 3])
-                extra_features = np.median(samples[:, 8:12], axis=0)
 
                 # Calibration row format:
                 # target_x, target_y,
@@ -1343,8 +1290,7 @@ def main():
                     right_x_std,
                     right_y_std,
                     average_yaw,
-                    average_pitch,
-                    *extra_features
+                    average_pitch
                 ])
 
                 print(f"Collected {len(samples)} samples.")
@@ -1366,7 +1312,7 @@ def main():
                 np.ones(len(calibration_array)),
                 calibration_array[:, 2:4]
             ))
-            gaze_coefficients, _, gaze_rank, _ = np.linalg.lstsq(
+            _, _, gaze_rank, _ = np.linalg.lstsq(
                 gaze_features,
                 calibration_array[:, :2],
                 rcond=None
@@ -1374,33 +1320,7 @@ def main():
             if gaze_rank < 3:
                 print("Gaze targets did not produce a stable mapping.")
                 return False
-
-            (
-                transition_response,
-                transition_sample_count,
-                transition_responses,
-                timestamp_ms,
-                cancelled
-            ) = collect_transition_test(
-                cap,
-                landmarker,
-                window_name,
-                timestamp_ms,
-                gaze_coefficients,
-                eye_close_thresholds,
-                ui_state
-            )
-            if cancelled:
-                print("Calibration cancelled during the gaze movement test.")
-                return False
-            if transition_response is None:
-                print("Movement response was not measurable; continuing with adaptive filtering.")
-            else:
-                print(
-                    f"Median gaze transition response: "
-                    f"{transition_response * 1000:.0f} ms "
-                    f"({len(transition_responses)}/{TRANSITION_SEGMENTS} switches)."
-                )
+            gaze_model = fit_gaze_model(calibration_array)
 
             yaw_coefficient, yaw_range, timestamp_ms, cancelled = (
                 collect_pose_correction(
@@ -1408,7 +1328,7 @@ def main():
                     landmarker,
                     window_name,
                     timestamp_ms,
-                    gaze_coefficients,
+                    gaze_model,
                     "yaw",
                     ui_state
                 )
@@ -1435,7 +1355,7 @@ def main():
                     landmarker,
                     window_name,
                     timestamp_ms,
-                    gaze_coefficients,
+                    gaze_model,
                     "pitch",
                     ui_state
                 )
@@ -1465,16 +1385,7 @@ def main():
                 "eye_reopen_threshold": [
                     float(value * (0.78 / EYE_OPEN_THRESHOLD_RATIO))
                     for value in eye_close_thresholds
-                ],
-                "transition_response_seconds": (
-                    float(transition_response)
-                    if transition_response is not None
-                    else None
-                ),
-                "transition_response_samples": [
-                    float(value) for value in transition_responses
-                ],
-                "transition_eye_samples": int(transition_sample_count)
+                ]
             }
 
     finally:
@@ -1527,4 +1438,7 @@ def main():
     return True
 
 if __name__ == "__main__":
-    raise SystemExit(0 if main() else 1)
+    outcome = main()
+    if outcome == "head":
+        raise SystemExit(HEAD_MODE_EXIT_CODE)
+    raise SystemExit(0 if outcome else 1)

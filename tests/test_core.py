@@ -11,7 +11,6 @@ from gaze_core import (
     POSE_INDICES,
     AdaptiveGazeFilter,
     angle_difference,
-    angle_range,
     get_board_geometry,
     get_cell_center,
     get_dwell_candidate,
@@ -38,7 +37,6 @@ def make_landmarks():
 def test_wrap_angle_and_still_pose_range_at_boundary():
     assert angle_difference(-179, 179) == 2
     assert np.allclose(wrap_angle([181, -181]), [-179, 179])
-    assert angle_range([178, 179, -180, -179]) == 3
     slope, measured_range = calibration.estimate_pose_slope(
         np.tile([179, -179, 178.5, -178.5, 179.5, -179.5], 5),
         np.linspace(300, 360, 30),
@@ -67,15 +65,61 @@ def test_neutral_pose_solver_uses_image_space_model():
     assert abs(pose[0]) < 1 and abs(pose[1]) < 1
 
 
+def test_head_pose_tracks_small_turns_without_exaggeration():
+    width, height = 1280, 720
+    camera = np.array([[1000, 0, width / 2], [0, 1000, height / 2], [0, 0, 1]], dtype=float)
+    # Slightly different proportions from MODEL_POINTS, like a real player's face.
+    face = np.array([
+        (0.0, 0.0, 0.0),
+        (0.0, 7.8, 3.7),
+        (-4.7, -3.6, 4.9),
+        (4.7, -3.6, 4.9),
+        (-2.6, 3.0, 3.7),
+        (2.6, 3.0, 3.7),
+    ])
+    for yaw in (-10, -3, 0, 3, 10):
+        image_points, _ = cv2.projectPoints(
+            face,
+            np.array([[0.0], [np.deg2rad(yaw)], [0.0]]),
+            np.array([[0.0], [0.0], [45.0]]),
+            camera,
+            np.zeros((4, 1)),
+        )
+        landmarks = make_landmarks()
+        for index, point in zip(POSE_INDICES, image_points.reshape(-1, 2)):
+            landmarks[index] = SimpleNamespace(x=point[0] / width, y=point[1] / height)
+        pose = get_head_pose(landmarks, width, height)
+        assert pose is not None
+        assert abs(pose[0] - yaw) < 1.5
+        assert abs(pose[2]) < 5
+
+
+def test_head_guidance_points_back_to_neutral():
+    assert calibration.get_head_guidance((3, -3, 0), 0, 0) is None
+    assert calibration.get_head_guidance((12, 0, 0), 0, 0).startswith("Turn head right")
+    assert calibration.get_head_guidance((-12, 0, 0), 0, 0).startswith("Turn head left")
+    assert calibration.get_head_guidance((0, 12, 0), 0, 0).startswith("Lift chin")
+    assert calibration.get_head_guidance((0, -12, 0), 0, 0).startswith("Lower chin")
+
+
 def test_dense_targets_match_game_bounds_and_cell_centers():
-    x1, y1, size, cell = get_board_geometry()
-    assert len(calibration.TARGETS) == 15
-    for _, tx, ty in calibration.TARGETS:
-        x, y = int(tx * main.SCREEN_WIDTH), int(ty * main.SCREEN_HEIGHT)
-        assert x1 < x < x1 + size
-        assert y1 < y < y1 + size
-    assert calibration.TARGETS[7][1:] == calibration.BOARD_CENTER_TARGET
-    assert get_cell_center(4)[0] == x1 + cell + cell // 2
+    x1, y1, cell_width, cell_height = get_board_geometry()
+    assert y1 + cell_height * 3 <= main.SCREEN_HEIGHT
+    assert len(calibration.TARGETS) == 9
+    for index, (_, tx, ty) in enumerate(calibration.TARGETS):
+        position = (tx * main.SCREEN_WIDTH, ty * main.SCREEN_HEIGHT)
+        assert main.get_hovered_cell(position) == index
+    assert calibration.TARGETS[4][1:] == calibration.BOARD_CENTER_TARGET
+    assert get_cell_center(4)[0] == x1 + cell_width + cell_width // 2
+
+
+def test_head_pointer_reaches_every_cell_in_the_natural_direction():
+    yaw, pitch = main.HEAD_YAW_PER_CELL, main.HEAD_PITCH_PER_CELL
+    for index in range(9):
+        row, column = divmod(index, 3)
+        # Positive yaw is the player's left, positive pitch is chin down.
+        pose = (5 - (column - 1) * yaw, -3 + (row - 1) * pitch, 0)
+        assert main.get_hovered_cell(main.map_head(pose, 5, -3)) == index
 
 
 def test_calibration_target_retry_policy_never_repeats_forever():
@@ -86,7 +130,7 @@ def test_calibration_target_retry_policy_never_repeats_forever():
 
 
 def test_dwell_hysteresis_retains_candidate_until_margin_crossed():
-    x1, y1, _, cell = get_board_geometry()
+    x1, _, cell, _ = get_board_geometry()
     y = get_cell_center(4)[1]
     near = (x1 + 2 * cell - int(cell * CELL_EDGE_HYSTERESIS / 2), y)
     beyond = (x1 + 2 * cell + int(cell * CELL_EDGE_HYSTERESIS * 1.5), y)
@@ -130,6 +174,15 @@ def test_camera_quality_warnings():
     close[234] = SimpleNamespace(x=0.05, y=0.5)
     close[454] = SimpleNamespace(x=0.95, y=0.5)
     assert "too close" in calibration.get_camera_quality_message(bright, close)
+
+
+def test_drift_correction_moves_gaze_onto_target():
+    targets = np.array([[640.0, 375.0], [812.0, 547.0]])
+    measured = targets + np.array([[60.0, -30.0], [50.0, -40.0]])
+    correction, consistent = main.assess_drift(targets - measured, 172)
+    assert consistent
+    assert np.all(np.abs(measured + correction - targets) <= 5)
+    assert not main.assess_drift([[150, 0], [-150, 0]], 172)[1]
 
 
 def test_drift_bias_median_is_additive_and_finite():
