@@ -12,6 +12,7 @@ import logging
 from collections import deque
 from pathlib import Path
 from camera import LatestFrameCamera
+from voice import VoiceCommands
 from gaze_model import predict_model, select_gaze_model
 from gaze_config import (
     BLINK_BASELINE_UPDATE_RATE,
@@ -70,6 +71,32 @@ WIN_COMBINATIONS = [
 ]
 
 GAME_QUIT_RECT = (SCREEN_WIDTH - 145, 22, 115, 48)
+
+# How long "Heard: ..." stays on screen after a voice command.
+VOICE_HINT_SECONDS = 1.5
+VOICE_KEYS = {"restart": "r", "center": "c", "quit": "q"}
+
+
+def voice_to_key(command, paused, key):
+    """Return the key a voice command stands for, or the key that was pressed."""
+    if command == ("resume" if paused else "pause"):
+        return ord("p")
+    if command in VOICE_KEYS:
+        return ord(VOICE_KEYS[command])
+    return key
+
+
+def draw_voice_hint(screen, text, origin):
+    cv2.putText(
+        screen,
+        text,
+        origin,
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (35, 100, 70),
+        2,
+        cv2.LINE_AA
+    )
 
 
 def draw_game_quit_button(screen):
@@ -566,7 +593,8 @@ def draw_game(
     face_detected,
     tracking_ready,
     blink_closed,
-    position
+    position,
+    voice_hint=None
 ):
 
     screen = np.full(
@@ -604,16 +632,19 @@ def draw_game(
         2
     )
 
-    cv2.putText(
-        screen,
-        "R: Restart   P: Pause   C: Re-center   Q: Quit",
-        (SCREEN_WIDTH - 590, 42),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.48,
-        (70, 70, 70),
-        1,
-        cv2.LINE_AA
-    )
+    if voice_hint is not None:
+        draw_voice_hint(screen, voice_hint, (SCREEN_WIDTH - 590, 42))
+    else:
+        cv2.putText(
+            screen,
+            "R: Restart   P: Pause   C: Re-center   Q: Quit",
+            (SCREEN_WIDTH - 590, 42),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (70, 70, 70),
+            1,
+            cv2.LINE_AA
+        )
 
     # Draw cells
     for i in range(9):
@@ -882,7 +913,7 @@ def draw_difficulty_screen(candidate, progress, position=None):
 # MAIN
 # ==========================================
 
-def main(seed=None, verbose=False):
+def main(seed=None, verbose=False, voice_enabled=True):
 
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
@@ -896,6 +927,8 @@ def main(seed=None, verbose=False):
         calibration_command = [sys.executable, CALIBRATION_SCRIPT]
         if verbose:
             calibration_command.append("--verbose")
+        if not voice_enabled:
+            calibration_command.append("--no-voice")
         calibration_result = subprocess.run(
             calibration_command,
             cwd=PROJECT_DIR,
@@ -1010,6 +1043,10 @@ def main(seed=None, verbose=False):
 
     last_timestamp_ms = 0
 
+    voice = VoiceCommands(enabled=voice_enabled)
+    voice_hint = None
+    voice_heard_at = 0.0
+
     try:
 
         with mp.tasks.vision.FaceLandmarker.create_from_options(
@@ -1021,6 +1058,13 @@ def main(seed=None, verbose=False):
                 if time.monotonic() - last_drift_recheck >= 300:
                     drift_recheck_due = True
                     last_drift_recheck = time.monotonic()
+
+                voice_command = voice.poll()
+                if voice_command is not None:
+                    voice_heard_at = time.monotonic()
+                    voice_hint = f"Heard: {voice_command}"
+                elif voice_hint is not None and time.monotonic() - voice_heard_at > VOICE_HINT_SECONDS:
+                    voice_hint = None
 
                 ret, frame = cap.read()
 
@@ -1399,12 +1443,17 @@ def main(seed=None, verbose=False):
                             2,
                             cv2.LINE_AA
                         )
+                    if voice_hint is not None:
+                        draw_voice_hint(screen, voice_hint, (SCREEN_WIDTH // 2 - 80, SCREEN_HEIGHT // 2 + 130))
                     cv2.imshow(WINDOW_NAME, screen)
-                    key = cv2.waitKey(1) & 0xFF
+                    key = voice_to_key(voice_command, paused, cv2.waitKey(1) & 0xFF)
                     if key in (ord("q"), ord("Q"), 27) or game_ui_state["quit"]:
                         break
                     if key in (ord("c"), ord("C")):
                         drift_recheck_due = True
+                    if voice_command in DIFFICULTY_OPTIONS:
+                        difficulty = voice_command
+                        print(f"Computer level: {difficulty} (voice)")
                     continue
 
                 if blink_closed and frozen_position is None:
@@ -1453,7 +1502,8 @@ def main(seed=None, verbose=False):
                     face_detected,
                     tracking_ready,
                     blink_closed,
-                    display_position
+                    display_position,
+                    voice_hint
                 )
 
                 if paused:
@@ -1473,7 +1523,7 @@ def main(seed=None, verbose=False):
 
                 cv2.imshow(WINDOW_NAME, screen)
 
-                key = cv2.waitKey(1) & 0xFF
+                key = voice_to_key(voice_command, paused, cv2.waitKey(1) & 0xFF)
 
                 if key in (ord("q"), ord("Q"), 27) or game_ui_state["quit"]:
                     break
@@ -1510,6 +1560,7 @@ def main(seed=None, verbose=False):
 
     finally:
 
+        voice.close()
         cap.release()
         cv2.destroyAllWindows()
 
@@ -1520,5 +1571,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Eye-Controlled XO")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose logging")
     parser.add_argument("--seed", type=int, default=None, help="Seed for deterministic easy/medium choices")
+    parser.add_argument("--no-voice", action="store_true", help="Turn off voice commands")
     arguments = parser.parse_args()
-    main(seed=arguments.seed, verbose=arguments.verbose)
+    main(seed=arguments.seed, verbose=arguments.verbose, voice_enabled=not arguments.no_voice)

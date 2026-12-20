@@ -17,7 +17,10 @@ Open PowerShell in this folder and run:
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe voice.py --download
 ```
+
+The last line downloads the offline speech model (about 40 MB) used for voice commands. Skip it to play without voice.
 
 ## Run
 
@@ -49,6 +52,22 @@ Eye mode can reuse a saved calibration after a 2-point check. Verification check
 - Optional wink selection is available in `gaze_config.py` by setting `WINK_MODE = True`; two-eye blinks remain the default.
 - R restarts at any time, P pauses, and Q, Escape, or the on-screen Quit button quits.
 
+## Voice commands
+
+Speech is recognized offline with Vosk; nothing is sent over the internet. The game shows "Heard: ..." when it understands a command. Start with `--no-voice` to turn voice off.
+
+| Screen | Say | Does |
+|---|---|---|
+| Start screen | "head" or "head mode" | Same as H |
+| Start screen | "eyes" or "eye mode" | Same as Space |
+| Level screen | "easy", "medium" or "hard" | Chooses that level |
+| Game | "restart", "repeat", "play again" or "new game" | Same as R |
+| Game | "pause" / "resume" or "continue" | Same as P |
+| Level screen, game | "center" | Same as C |
+| Everywhere above | "quit" or "exit" | Same as Q |
+
+The first time, the computer may ask to allow microphone access for the terminal or editor you run the game from.
+
 The application draws an on-screen cursor only. It does not move or click the system mouse.
 
 ## Files
@@ -57,6 +76,7 @@ The application draws an on-screen cursor only. It does not move or click the sy
 - `calibration.py`: start screen, camera checks, 9-point gaze calibration, and head-motion refinement.
 - `gaze_core.py`, `gaze_model.py`, `camera.py`: face measurements, gaze model, and webcam access.
 - `gaze_config.py`: settings, including head mode speed and blink timing.
+- `voice.py`: offline voice commands, and `python voice.py --download` to fetch the speech model.
 - `face_landmarker.task`: MediaPipe face-landmark model used by both programs.
 - `requirements.txt`: tested Python dependencies.
 - `user_calibration.npy`: generated locally after a successful eye calibration; excluded from source control.

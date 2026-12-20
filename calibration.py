@@ -5,8 +5,10 @@ import numpy as np
 import time
 import os
 import json
+import sys
 from pathlib import Path
 from camera import LatestFrameCamera
+from voice import VoiceCommands
 from gaze_config import (
     DEFAULT_YAW_COEFFICIENT,
     EYE_OPEN_RATIO_MIN,
@@ -479,7 +481,7 @@ def read_camera_result(cap, landmarker, previous_timestamp_ms):
     return frame, landmarks, timestamp_ms
 
 
-def wait_for_start(cap, landmarker, window_name, ui_state):
+def wait_for_start(cap, landmarker, window_name, ui_state, voice):
 
     button_rect = ui_state["start_rect"]
     reuse_rect = ui_state.get("reuse_rect")
@@ -518,18 +520,19 @@ def wait_for_start(cap, landmarker, window_name, ui_state):
         )
         cv2.imshow(window_name, screen)
         key = cv2.waitKey(1) & 0xFF
+        command = voice.poll()
 
-        if key in (ord("q"), ord("Q"), 27) or ui_state["quit"]:
+        if key in (ord("q"), ord("Q"), 27) or ui_state["quit"] or command == "quit":
             return None
 
-        if key in (ord(" "), ord("f"), ord("F")):
+        if key in (ord(" "), ord("f"), ord("F")) or command == "eyes":
             ui_state["start"] = False
             ui_state["mode"] = "full"
             if ready:
                 return timestamp_ms, "full"
             print("Start is available when both eyes and irises are visible.")
 
-        if key in (ord("h"), ord("H")):
+        if key in (ord("h"), ord("H")) or command == "head":
             ui_state["start"] = True
             ui_state["mode"] = "head"
 
@@ -1016,12 +1019,18 @@ def main():
 
         with FaceLandmarker.create_from_options(options) as landmarker:
 
-            start_result = wait_for_start(
-                cap,
-                landmarker,
-                window_name,
-                ui_state
-            )
+            # Voice is only used on the start screen; the game listens again itself.
+            voice = VoiceCommands(enabled="--no-voice" not in sys.argv)
+            try:
+                start_result = wait_for_start(
+                    cap,
+                    landmarker,
+                    window_name,
+                    ui_state,
+                    voice
+                )
+            finally:
+                voice.close()
             if start_result is None:
                 print("Calibration cancelled before start.")
                 return False
