@@ -1,5 +1,13 @@
 DWELL_TIME = 0.55
 CELL_EDGE_HYSTERESIS = 0.12
+# How long the pointer must be off a locked cell before the lock is released.
+LOCK_RELEASE_TIME = 0.25
+
+# Head mode: degrees of head movement that move the pointer by one cell.
+HEAD_YAW_PER_CELL = 8.0
+HEAD_PITCH_PER_CELL = 7.0
+# calibration.py exit code meaning "start the game in head mode".
+HEAD_MODE_EXIT_CODE = 10
 
 BLINK_CALIBRATION_SECONDS = 2.0
 BLINK_CLOSE_RATIO = 0.68
@@ -14,7 +22,7 @@ GAZE_PREBLINK_BUFFER_SECONDS = 0.15
 WINK_MODE = False
 
 FILTER_MIN_CUTOFF = 1.1
-FILTER_BETA = 0.04
+FILTER_BETA = 0.005
 FILTER_DERIVATIVE_CUTOFF = 1.0
 
 USE_YAW_COMPENSATION = True
@@ -26,6 +34,7 @@ EYE_OPEN_THRESHOLD_RATIO = 0.68
 MIN_FRAME_BRIGHTNESS = 48.0
 MIN_FACE_WIDTH_RATIO = 0.20
 MAX_FACE_WIDTH_RATIO = 0.72
-HEAD_STILL_TOLERANCE = 8.0
+# Tight enough that following the dots with the head is rejected.
+HEAD_STILL_TOLERANCE = 3.5
 OUTLIER_MAD_SCALE = 4.0
 MIN_TARGET_SAMPLES = 30

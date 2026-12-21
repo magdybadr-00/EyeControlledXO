@@ -12,3 +12,7 @@ recordings/
 *.csv
 *.mp4
 *.avi
+
+# Offline speech model, downloaded by: python voice.py --download
+vosk-model-*/
+vosk-model-*.zip

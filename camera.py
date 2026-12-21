@@ -87,6 +87,8 @@ class LatestFrameCamera:
 
     def release(self):
         self.stop_event.set()
-        self.capture.release()
+        # Releasing while the thread is inside read() can crash the process.
         if self.thread.is_alive():
-            self.thread.join(timeout=1.0)
+            self.thread.join(timeout=3.0)
+        if not self.thread.is_alive():
+            self.capture.release()
