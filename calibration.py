@@ -36,6 +36,40 @@ from gaze_core import (
     get_eye_measurements as core_get_eye_measurements,
     get_head_pose as core_get_head_pose,
 )
+from ui_style import (
+    ACCENT_AMBER,
+    ACCENT_AMBER_SOFT,
+    ACCENT_CRIMSON,
+    ACCENT_EMERALD,
+    ACCENT_PRIMARY,
+    BG_CANVAS,
+    BG_SUBTLE,
+    BG_SURFACE,
+    BORDER_HAIRLINE,
+    EYE_CONTOUR_COLOR,
+    FONT,
+    IRIS_COLOR,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    TOP_BAR_HEIGHT,
+    clear_saved_calibration,
+    draw_button,
+    draw_controls_guide_modal,
+    draw_guidance_badge,
+    draw_radial_target,
+    draw_readiness_row,
+    draw_rounded_rect,
+    draw_settings_drawer,
+    draw_soft_shadow,
+    draw_stepper,
+    draw_top_bar,
+    load_settings,
+    point_in_rect,
+    save_scoreboard,
+    save_settings,
+    DEFAULT_SCOREBOARD,
+)
 
 # ==========================================
 # SETTINGS
@@ -104,33 +138,67 @@ def get_eye_ratios(landmarks):
     return core_get_eye_ratios(landmarks)
 
 
-def get_camera_quality_message(frame, landmarks):
+def get_camera_readiness(frame, landmarks):
 
     if frame is None:
-        return "Camera frame missing. Check that the webcam is connected."
+        return {
+            "lighting_ok": False,
+            "distance_ok": False,
+            "eyes_ok": False,
+            "ready": False,
+            "message": "Camera frame missing. Check that the webcam is connected.",
+        }
 
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     brightness = float(np.mean(gray))
-    if brightness < MIN_FRAME_BRIGHTNESS:
-        return "Room is too dark. Add a light in front of your face."
+    lighting_ok = brightness >= MIN_FRAME_BRIGHTNESS
 
     if landmarks is None:
-        return "Face not seen. Center your face in the camera view."
+        return {
+            "lighting_ok": lighting_ok,
+            "distance_ok": False,
+            "eyes_ok": False,
+            "ready": False,
+            "message": (
+                "Room is too dark. Add a light in front of your face."
+                if not lighting_ok
+                else "Face not seen. Center your face in the camera view."
+            ),
+        }
 
     face_width_ratio = abs(landmarks[454].x - landmarks[234].x)
-    if face_width_ratio < MIN_FACE_WIDTH_RATIO:
-        return "Face is too far away. Move closer to the webcam."
-    if face_width_ratio > MAX_FACE_WIDTH_RATIO:
-        return "Face is too close. Move back from the webcam."
+    distance_ok = MIN_FACE_WIDTH_RATIO <= face_width_ratio <= MAX_FACE_WIDTH_RATIO
 
     ratios = get_eye_ratios(landmarks)
-    if ratios is None or any(ratio <= EYE_OPEN_RATIO_MIN for ratio in ratios):
-        return "Eyes or irises not seen clearly. Face the camera and open both eyes."
+    eyes_open = ratios is not None and all(ratio > EYE_OPEN_RATIO_MIN for ratio in ratios)
+    measurements_ok = get_eye_measurements(landmarks, frame.shape[1], frame.shape[0]) is not None
+    eyes_ok = eyes_open and measurements_ok
 
-    if get_eye_measurements(landmarks, frame.shape[1], frame.shape[0]) is None:
-        return "Eye landmarks are unclear. Face the camera and adjust the lighting."
+    if not lighting_ok:
+        message = "Room is too dark. Add a light in front of your face."
+    elif face_width_ratio < MIN_FACE_WIDTH_RATIO:
+        message = "Face is too far away. Move closer to the webcam."
+    elif face_width_ratio > MAX_FACE_WIDTH_RATIO:
+        message = "Face is too close. Move back from the webcam."
+    elif not eyes_open:
+        message = "Eyes or irises not seen clearly. Face the camera and open both eyes."
+    elif not measurements_ok:
+        message = "Eye landmarks are unclear. Face the camera and adjust the lighting."
+    else:
+        message = None
 
-    return None
+    return {
+        "lighting_ok": lighting_ok,
+        "distance_ok": distance_ok,
+        "eyes_ok": eyes_ok,
+        "ready": lighting_ok and distance_ok and eyes_ok,
+        "message": message,
+    }
+
+
+def get_camera_quality_message(frame, landmarks):
+
+    return get_camera_readiness(frame, landmarks)["message"]
 
 
 def filter_calibration_outliers(samples):
@@ -244,44 +312,125 @@ def draw_quit_button(screen):
     draw_text(screen, "QUIT", x + 31, y + 32, 0.58, (250, 250, 250))
 
 
+def _update_dwell_from_x(x, rect, settings):
+    rx, _, rw, _ = rect
+    ratio = float(np.clip((x - rx) / max(rw, 1), 0.0, 1.0))
+    value = round((0.35 + ratio * (1.20 - 0.35)) / 0.05) * 0.05
+    settings["dwell_time"] = float(np.clip(value, 0.35, 1.20))
+    save_settings(settings)
+
+
 def handle_calibration_click(event, x, y, flags, state):
+
+    if event == cv2.EVENT_MOUSEMOVE and state.get("dragging_slider"):
+        slider_rect = (state.get("settings_rects") or {}).get("dwell_slider")
+        if slider_rect is not None:
+            _update_dwell_from_x(x, slider_rect, state["settings"])
+        return
+
+    if event == cv2.EVENT_LBUTTONUP:
+        state["dragging_slider"] = False
+        return
 
     if event != cv2.EVENT_LBUTTONDOWN:
         return
 
-    quit_x, quit_y, quit_width, quit_height = QUIT_BUTTON_RECT
-    if quit_x <= x <= quit_x + quit_width and quit_y <= y <= quit_y + quit_height:
-        state["quit"] = True
+    # Handle Settings drawer interactions first
+    if state.get("settings_open"):
+        s_rects = state.get("settings_rects") or {}
+        if point_in_rect(x, y, s_rects.get("close")):
+            state["settings_open"] = False
+            state["confirm_score"] = False
+            state["confirm_cal"] = False
+            return
+        if point_in_rect(x, y, s_rects.get("dwell_slider")):
+            state["dragging_slider"] = True
+            _update_dwell_from_x(x, s_rects["dwell_slider"], state["settings"])
+            return
+        for key in ("wink_mode", "sound_enabled", "voice_enabled", "show_game_preview"):
+            if point_in_rect(x, y, s_rects.get(key)):
+                state["settings"][key] = not state["settings"][key]
+                save_settings(state["settings"])
+                if key == "voice_enabled":
+                    state["voice_changed"] = True
+                return
+        if point_in_rect(x, y, s_rects.get("reset_score")):
+            state["confirm_score"] = True
+            return
+        if point_in_rect(x, y, s_rects.get("reset_score_confirm")):
+            save_scoreboard(dict(DEFAULT_SCOREBOARD))
+            state["confirm_score"] = False
+            return
+        if point_in_rect(x, y, s_rects.get("reset_score_cancel")):
+            state["confirm_score"] = False
+            return
+        if point_in_rect(x, y, s_rects.get("clear_cal")) and state.get("reuse_available"):
+            state["confirm_cal"] = True
+            return
+        if point_in_rect(x, y, s_rects.get("clear_cal_confirm")):
+            clear_saved_calibration()
+            state["reuse_available"] = False
+            state["confirm_cal"] = False
+            return
+        if point_in_rect(x, y, s_rects.get("clear_cal_cancel")):
+            state["confirm_cal"] = False
+            return
+        # Clicking outside the drawer closes it
+        if x < SCREEN_WIDTH - min(400, SCREEN_WIDTH - 32):
+            state["settings_open"] = False
+            state["confirm_score"] = False
+            state["confirm_cal"] = False
+        return
 
-    start_rect = state.get("start_rect")
-    if start_rect is not None:
-        start_x, start_y, start_width, start_height = start_rect
-        if (
-            start_x <= x <= start_x + start_width
-            and start_y <= y <= start_y + start_height
-        ):
-            state["start"] = True
-            state["mode"] = "full"
+    # Handle Controls Guide modal
+    if state.get("guide_open"):
+        g_rects = state.get("guide_rects") or {}
+        if point_in_rect(x, y, g_rects.get("close")):
+            state["guide_open"] = False
+            return
+        return
 
-    reuse_rect = state.get("reuse_rect")
-    if reuse_rect is not None:
-        reuse_x, reuse_y, reuse_width, reuse_height = reuse_rect
-        if (
-            reuse_x <= x <= reuse_x + reuse_width
-            and reuse_y <= y <= reuse_y + reuse_height
-        ):
-            state["start"] = True
-            state["mode"] = "reuse"
+    # Top bar buttons
+    top_rects = state.get("top_rects") or {}
+    if state.get("welcome_active"):
+        if point_in_rect(x, y, top_rects.get("guide")):
+            state["guide_open"] = True
+            state["settings_open"] = False
+            return
+        if point_in_rect(x, y, top_rects.get("settings")):
+            state["settings_open"] = True
+            state["guide_open"] = False
+            return
+    if point_in_rect(x, y, top_rects.get("right")):
+        if state.get("top_right_mode") == "voice":
+            state["settings"]["voice_enabled"] = not state["settings"]["voice_enabled"]
+            save_settings(state["settings"])
+            state["voice_changed"] = True
+        else:
+            state["quit"] = True
+        return
 
-    head_rect = state.get("head_rect")
-    if head_rect is not None:
-        head_x, head_y, head_width, head_height = head_rect
-        if (
-            head_x <= x <= head_x + head_width
-            and head_y <= y <= head_y + head_height
-        ):
-            state["start"] = True
-            state["mode"] = "head"
+    # Calibration summary buttons
+    if state.get("summary_active"):
+        if point_in_rect(x, y, state.get("summary_continue_rect")):
+            state["summary_choice"] = "continue"
+        elif point_in_rect(x, y, state.get("summary_retry_rect")):
+            state["summary_choice"] = "retry"
+        return
+
+    # Welcome screen launch buttons
+    if point_in_rect(x, y, state.get("head_rect")):
+        state["start"] = True
+        state["mode"] = "head"
+        return
+    if point_in_rect(x, y, state.get("start_rect")):
+        state["start"] = True
+        state["mode"] = "full"
+        return
+    if point_in_rect(x, y, state.get("reuse_rect")):
+        state["start"] = True
+        state["mode"] = "reuse"
+        return
 
 
 def get_head_pose(landmarks, frame_width, frame_height):
@@ -295,11 +444,23 @@ def draw_camera_preview(screen, frame, landmarks, origin, size):
     preview_width, preview_height = size
 
     if frame is None:
-        preview = np.zeros(
+        preview = np.full(
             (preview_height, preview_width, 3),
+            (42, 23, 15),
             dtype=np.uint8
         )
-        draw_text(preview, "Camera unavailable", 20, preview_height // 2)
+        msg = "Camera unavailable"
+        (tw, th), _ = cv2.getTextSize(msg, FONT, 0.55, 1)
+        cv2.putText(
+            preview,
+            msg,
+            ((preview_width - tw) // 2, (preview_height + th) // 2),
+            FONT,
+            0.55,
+            (226, 232, 240),
+            1,
+            cv2.LINE_AA,
+        )
     else:
         preview = cv2.resize(frame, size)
 
@@ -319,7 +480,7 @@ def draw_camera_preview(screen, frame, landmarks, origin, size):
                     preview,
                     [eye_points],
                     True,
-                    (0, 220, 255),
+                    EYE_CONTOUR_COLOR,
                     2,
                     cv2.LINE_AA
                 )
@@ -332,17 +493,86 @@ def draw_camera_preview(screen, frame, landmarks, origin, size):
                     int(iris_center[0] * preview_width),
                     int(iris_center[1] * preview_height)
                 )
-                cv2.circle(preview, center, 8, (40, 255, 80), 2)
-                cv2.circle(preview, center, 3, (40, 255, 80), -1)
+                cv2.circle(preview, center, 8, IRIS_COLOR, 2, cv2.LINE_AA)
+                cv2.circle(preview, center, 3, IRIS_COLOR, -1, cv2.LINE_AA)
 
-    screen[y:y + preview_height, x:x + preview_width] = preview
-    cv2.rectangle(
-        screen,
-        (x, y),
-        (x + preview_width, y + preview_height),
-        (40, 50, 60),
-        2
+    radius = max(10, min(16, preview_width // 40))
+    draw_soft_shadow(screen, (x, y, preview_width, preview_height), radius=radius, offset_y=5, alpha=0.07)
+
+    # Mask the 4 corners so no square pixels poke outside the rounded border.
+    mask = np.zeros((preview_height, preview_width), dtype=np.uint8)
+    draw_rounded_rect(mask, (0, 0, preview_width, preview_height), radius, fill_color=255)
+    roi = screen[y:y + preview_height, x:x + preview_width]
+    roi[mask > 0] = preview[mask > 0]
+
+    draw_rounded_rect(screen, (x, y, preview_width, preview_height), radius, border_color=BORDER_HAIRLINE, thickness=2)
+
+
+def get_welcome_layout(screen_width=SCREEN_WIDTH, screen_height=SCREEN_HEIGHT):
+    scale = float(np.clip(min(screen_width / 1280.0, screen_height / 720.0), 1.0, 2.0))
+    side_margin = int(screen_width * 0.065)
+    gap = max(48, int(screen_width * 0.045))
+    avail_w = screen_width - 2 * side_margin - gap
+    left_w = int(avail_w * 0.48)
+    right_w = avail_w - left_w
+
+    left_x = side_margin
+    preview_x = left_x + left_w + gap
+    preview_w = right_w
+    avail_h = screen_height - TOP_BAR_HEIGHT
+    preview_h = min(int(preview_w * 0.625), int(avail_h * 0.64))
+
+    center_y = TOP_BAR_HEIGHT + avail_h // 2
+
+    # Right column height: preview + gap + readiness row + status line
+    readiness_gap = int(18 * scale)
+    readiness_h = int(52 * scale)
+    right_total_h = preview_h + readiness_gap + readiness_h
+    preview_y = max(TOP_BAR_HEIGHT + 24, center_y - right_total_h // 2)
+
+    # Left column metrics scaled proportionally
+    eyebrow_to_h1 = int(42 * scale)
+    h1_to_h2 = int(48 * scale)
+    h2_to_sub1 = int(40 * scale)
+    sub1_to_sub2 = int(28 * scale)
+    sub2_to_head = int(38 * scale)
+    head_h = int(96 * scale)
+    row_gap = int(16 * scale)
+    sec_h = int(84 * scale)
+    sec_gap = int(16 * scale)
+    hint_gap = int(32 * scale)
+
+    left_total_h = (
+        eyebrow_to_h1 + h1_to_h2 + h2_to_sub1 + sub1_to_sub2
+        + sub2_to_head + head_h + row_gap + sec_h + hint_gap
     )
+    eyebrow_y = max(TOP_BAR_HEIGHT + 36, center_y - left_total_h // 2)
+    h1_y = eyebrow_y + eyebrow_to_h1
+    h2_y = h1_y + h1_to_h2
+    sub1_y = h2_y + h2_to_sub1
+    sub2_y = sub1_y + sub1_to_sub2
+    head_y = sub2_y + sub2_to_head
+    sec_y = head_y + head_h + row_gap
+    half_w = (left_w - sec_gap) // 2
+
+    return {
+        "scale": scale,
+        "left_x": left_x,
+        "left_w": left_w,
+        "eyebrow_y": eyebrow_y,
+        "h1_y": h1_y,
+        "h2_y": h2_y,
+        "sub1_y": sub1_y,
+        "sub2_y": sub2_y,
+        "hint_y": sec_y + sec_h + hint_gap,
+        "head_rect": (left_x, head_y, left_w, head_h),
+        "start_rect": (left_x, sec_y, half_w, sec_h),
+        "reuse_rect": (left_x + half_w + sec_gap, sec_y, left_w - half_w - sec_gap, sec_h),
+        "preview_origin": (preview_x, preview_y),
+        "preview_size": (preview_w, preview_h),
+        "readiness_y": preview_y + preview_h + readiness_gap,
+        "status_y": preview_y + preview_h + readiness_gap + int(56 * max(1.0, scale * 0.90)),
+    }
 
 
 def draw_welcome_screen(
@@ -353,50 +583,203 @@ def draw_welcome_screen(
     ready,
     reuse_rect=None,
     reuse_available=False,
-    head_rect=None
+    head_rect=None,
+    readiness=None,
+    ui_state=None,
 ):
 
     screen = np.full(
         (SCREEN_HEIGHT, SCREEN_WIDTH, 3),
-        (242, 245, 246),
+        BG_CANVAS,
         dtype=np.uint8
     )
-    x, y, width, height = button_rect
 
-    draw_text(screen, "EYE-CONTROLLED XO", 70, 120, 1.15, (30, 45, 50))
-    draw_text(screen, "Welcome", 70, 205, 0.9, (40, 90, 110))
-    draw_text(screen, "Head mode: turn your head to aim. No calibration.", 70, 270, 0.62, (45, 55, 60))
-    draw_text(screen, "Eye mode: aim with your eyes. Less accurate, about 75 seconds of setup.", 70, 310, 0.55, (45, 55, 60))
+    settings = (ui_state or {}).get("settings", load_settings())
+    top_rects = draw_top_bar(
+        screen,
+        show_camera_toggle=False,
+        guide_open=bool((ui_state or {}).get("guide_open")),
+        settings_open=bool((ui_state or {}).get("settings_open")),
+        right_mode="voice",
+        voice_enabled=bool(settings.get("voice_enabled", True)),
+    )
+    if ui_state is not None:
+        ui_state["top_rects"] = top_rects
+        ui_state["top_right_mode"] = "voice"
+
+    layout = get_welcome_layout(SCREEN_WIDTH, SCREEN_HEIGHT)
+    scale = layout["scale"]
+    left_x = layout["left_x"]
+    head_rect = head_rect if head_rect is not None else layout["head_rect"]
+    button_rect = button_rect if button_rect is not None else layout["start_rect"]
+    reuse_rect = reuse_rect if reuse_rect is not None else layout["reuse_rect"]
+
+    bold_t = 2 if scale < 1.35 else 3
+    ui_t = 1 if scale < 1.35 else 2
+
+    # Left column: product intro + mode cards
+    cv2.putText(
+        screen,
+        "Hands-free webcam Tic-Tac-Toe  /  Local tracking",
+        (left_x, layout["eyebrow_y"]),
+        FONT,
+        0.48 * max(1.0, scale * 0.90),
+        TEXT_SECONDARY,
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        screen,
+        "Aim with your head or eyes,",
+        (left_x, layout["h1_y"]),
+        FONT,
+        1.10 * max(1.0, scale * 0.92),
+        TEXT_PRIMARY,
+        bold_t,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        screen,
+        "blink to play.",
+        (left_x, layout["h2_y"]),
+        FONT,
+        1.10 * max(1.0, scale * 0.92),
+        TEXT_PRIMARY,
+        bold_t,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        screen,
+        "Head mode skips calibration. Eye mode runs a 5-step",
+        (left_x, layout["sub1_y"]),
+        FONT,
+        0.50 * max(1.0, scale * 0.90),
+        TEXT_SECONDARY,
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        screen,
+        "iris calibration (~75s) and saves your profile locally.",
+        (left_x, layout["sub2_y"]),
+        FONT,
+        0.50 * max(1.0, scale * 0.90),
+        TEXT_SECONDARY,
+        1,
+        cv2.LINE_AA,
+    )
+
+    pad_x = int(20 * scale)
+    card_radius = int(12 * max(1.0, scale * 0.9))
 
     if head_rect is not None:
         hx, hy, hw, hh = head_rect
-        head_color = (150, 95, 30) if ready else (135, 145, 145)
-        cv2.rectangle(screen, (hx, hy), (hx + hw, hy + hh), head_color, -1)
-        cv2.rectangle(screen, (hx, hy), (hx + hw, hy + hh), (110, 65, 20), 2)
-        head_label = "HEAD MODE - MOST RELIABLE (H)" if ready else "CENTER FACE TO START"
-        draw_text(screen, head_label, hx + 25, hy + hh // 2 + 10, 0.7)
+        fill = ACCENT_PRIMARY if ready else BG_SUBTLE
+        border = ACCENT_PRIMARY if ready else BORDER_HAIRLINE
+        fg = (255, 255, 255) if ready else TEXT_MUTED
+        sub_fg = (242, 236, 224) if ready else TEXT_MUTED
+        draw_rounded_rect(screen, (hx, hy, hw, hh), card_radius, fill_color=fill, border_color=border, thickness=1 if ready else 2)
+        head_label = "Head mode (Recommended)" if ready else "Center face to start"
+        title_scale = 0.68 * max(1.0, scale * 0.90)
+        desc_scale = 0.46 * max(1.0, scale * 0.88)
+        hint_scale = 0.45 * max(1.0, scale * 0.88)
+        cv2.putText(screen, head_label, (hx + pad_x, hy + int(hh * 0.44)), FONT, title_scale, fg, 2, cv2.LINE_AA)
+        cv2.putText(screen, "Turn your head to aim  /  No calibration", (hx + pad_x, hy + int(hh * 0.74)), FONT, desc_scale, sub_fg, 1, cv2.LINE_AA)
+        key_txt = "Press H"
+        (kw, kh), _ = cv2.getTextSize(key_txt, FONT, hint_scale, 1)
+        cv2.putText(screen, key_txt, (hx + hw - pad_x - kw, hy + (hh + kh) // 2), FONT, hint_scale, sub_fg, 1, cv2.LINE_AA)
 
-    button_color = (45, 125, 95) if ready else (135, 145, 145)
-    cv2.rectangle(screen, (x, y), (x + width, y + height), button_color, -1)
-    cv2.rectangle(screen, (x, y), (x + width, y + height), (30, 90, 70), 2)
-    button_label = "EYE MODE (SPACE)" if ready else "CENTER FACE TO START"
-    draw_text(screen, button_label, x + 25, y + height // 2 + 10, 0.65)
+    x, y, width, height = button_rect
+    fill = BG_SURFACE if ready else BG_SUBTLE
+    border = BORDER_HAIRLINE
+    fg = TEXT_PRIMARY if ready else TEXT_MUTED
+    sub_fg = TEXT_SECONDARY if ready else TEXT_MUTED
+    sec_title_scale = 0.60 * max(1.0, scale * 0.90)
+    sec_desc_scale = 0.40 * max(1.0, scale * 0.90)
+    sec_key_scale = 0.42 * max(1.0, scale * 0.88)
+    draw_rounded_rect(screen, (x, y, width, height), card_radius, fill_color=fill, border_color=border, thickness=1 if ready else 2)
+    cv2.putText(screen, "Eye mode", (x + pad_x, y + int(height * 0.43)), FONT, sec_title_scale, fg, ui_t, cv2.LINE_AA)
+    cv2.putText(screen, "5-step calibration (~75s)", (x + pad_x, y + int(height * 0.74)), FONT, sec_desc_scale, sub_fg, 1, cv2.LINE_AA)
+    (sp_w, _), _ = cv2.getTextSize("Space", FONT, sec_key_scale, 1)
+    cv2.putText(screen, "Space", (x + width - pad_x - sp_w, y + int(height * 0.43)), FONT, sec_key_scale, sub_fg, 1, cv2.LINE_AA)
+
     if reuse_rect is not None:
         rx, ry, rw, rh = reuse_rect
-        reuse_color = (45, 125, 95) if ready and reuse_available else (135, 145, 145)
-        cv2.rectangle(screen, (rx, ry), (rx + rw, ry + rh), reuse_color, -1)
-        cv2.rectangle(screen, (rx, ry), (rx + rw, ry + rh), (30, 90, 70), 2)
-        reuse_label = "EYE MODE, REUSE (V)" if reuse_available else "NO SAVED PROFILE"
-        draw_text(screen, reuse_label, rx + 25, ry + rh // 2 + 10, 0.62)
-    draw_text(screen, "Click an option or press its key", x, y + height + 42, 0.48, (65, 75, 80))
-    draw_text(screen, status, 70, SCREEN_HEIGHT - 95, 0.6, (35, 100, 70))
+        r_active = ready and reuse_available
+        r_fill = BG_SURFACE if r_active else BG_SUBTLE
+        r_fg = TEXT_PRIMARY if r_active else TEXT_MUTED
+        r_sub = TEXT_SECONDARY if r_active else TEXT_MUTED
+        draw_rounded_rect(screen, (rx, ry, rw, rh), card_radius, fill_color=r_fill, border_color=BORDER_HAIRLINE, thickness=1 if r_active else 2)
+        cv2.putText(screen, "Reuse profile", (rx + pad_x, ry + int(rh * 0.43)), FONT, sec_title_scale, r_fg, ui_t, cv2.LINE_AA)
+        cv2.putText(
+            screen,
+            "Quick 2-point check" if reuse_available else "No saved profile",
+            (rx + pad_x, ry + int(rh * 0.74)),
+            FONT,
+            sec_desc_scale,
+            r_sub,
+            1,
+            cv2.LINE_AA,
+        )
+        if reuse_available:
+            (vw, _), _ = cv2.getTextSize("V", FONT, sec_key_scale, 1)
+            cv2.putText(screen, "V", (rx + rw - pad_x - vw, ry + int(rh * 0.43)), FONT, sec_key_scale, r_sub, 1, cv2.LINE_AA)
 
-    preview_size = (min(620, SCREEN_WIDTH // 3), min(350, SCREEN_HEIGHT // 3))
-    preview_origin = (SCREEN_WIDTH - preview_size[0] - 70, SCREEN_HEIGHT // 2 - preview_size[1] // 2)
-    draw_camera_preview(screen, frame, landmarks, preview_origin, preview_size)
-    draw_text(screen, "Eye contours + iris/pupil centers", preview_origin[0], preview_origin[1] - 18, 0.5, (45, 55, 60))
-    draw_quit_button(screen)
+    cv2.putText(
+        screen,
+        'Click a mode, press its key, or say "head" / "eyes".',
+        (left_x, layout["hint_y"]),
+        FONT,
+        0.46 * max(1.0, scale * 0.88),
+        TEXT_MUTED,
+        1,
+        cv2.LINE_AA,
+    )
+
+    # Right column: live camera preview + readiness checklist
+    preview_x, preview_y = layout["preview_origin"]
+    preview_w, preview_h = layout["preview_size"]
+    draw_camera_preview(screen, frame, landmarks, (preview_x, preview_y), (preview_w, preview_h))
+
+    if readiness is None:
+        readiness = {
+            "lighting_ok": ready,
+            "distance_ok": ready,
+            "eyes_ok": ready,
+        }
+    draw_readiness_row(screen, (preview_x, layout["readiness_y"]), preview_w, readiness, scale=scale)
+    status_color = ACCENT_EMERALD if ready else TEXT_SECONDARY
+    cv2.putText(
+        screen,
+        status,
+        (preview_x, layout["status_y"]),
+        FONT,
+        0.46 * max(1.0, scale * 0.88),
+        status_color,
+        1,
+        cv2.LINE_AA,
+    )
+
+    if ui_state is not None:
+        if ui_state.get("settings_open"):
+            ui_state["settings_rects"] = draw_settings_drawer(
+                screen,
+                settings,
+                reuse_available,
+                confirm_score=bool(ui_state.get("confirm_score")),
+                confirm_cal=bool(ui_state.get("confirm_cal")),
+            )
+        elif ui_state.get("guide_open"):
+            ui_state["guide_rects"] = draw_controls_guide_modal(screen)
+
     return screen
+
+
+def _infer_step_number(title):
+    for number in range(1, 6):
+        if title.startswith(f"STEP {number}"):
+            return number
+    return 0
 
 
 def draw_stage_screen(
@@ -406,58 +789,135 @@ def draw_stage_screen(
     progress,
     frame,
     landmarks,
-    target=None
+    target=None,
+    guidance=None,
+    ui_state=None,
 ):
 
     screen = np.full(
         (SCREEN_HEIGHT, SCREEN_WIDTH, 3),
-        (242, 245, 246),
+        BG_CANVAS,
         dtype=np.uint8
     )
 
-    draw_text(screen, title, 50, 55, 0.8, (30, 45, 50))
-    draw_text(screen, instruction, 50, 100, 0.58, (45, 55, 60))
-    draw_text(screen, status, 50, 145, 0.56, (35, 100, 70))
-
-    if target is not None:
-        draw_target(screen, target[0], target[1])
-
-    bar_left = 50
-    bar_top = SCREEN_HEIGHT - 65
-    bar_width = int((SCREEN_WIDTH - 100) * np.clip(progress, 0.0, 1.0))
-    cv2.rectangle(
+    top_rects = draw_top_bar(
         screen,
-        (bar_left, bar_top),
-        (SCREEN_WIDTH - 50, bar_top + 12),
-        (205, 215, 215),
-        1
+        show_camera_toggle=False,
+        right_mode="quit",
     )
-    if bar_width > 0:
-        cv2.rectangle(
-            screen,
-            (bar_left, bar_top),
-            (bar_left + bar_width, bar_top + 12),
-            (45, 145, 105),
-            -1
-        )
+    if ui_state is not None:
+        ui_state["top_rects"] = top_rects
+        ui_state["top_right_mode"] = "quit"
 
-    preview_size = (min(420, SCREEN_WIDTH // 3), min(236, SCREEN_HEIGHT // 3))
+    step_num = _infer_step_number(title)
+    draw_stepper(screen, step_num)
+
+    # Centered clean title / instruction / status
+    meta_y = TOP_BAR_HEIGHT + (68 if step_num > 0 else 44)
+    (tw, _), _ = cv2.getTextSize(title, FONT, 0.72, 2)
+    cv2.putText(screen, title, ((SCREEN_WIDTH - tw) // 2, meta_y), FONT, 0.72, TEXT_PRIMARY, 2, cv2.LINE_AA)
+
+    (iw, _), _ = cv2.getTextSize(instruction, FONT, 0.50, 1)
+    cv2.putText(screen, instruction, ((SCREEN_WIDTH - iw) // 2, meta_y + 30), FONT, 0.50, TEXT_SECONDARY, 1, cv2.LINE_AA)
+
+    warn = any(word in status.lower() for word in ("dark", "far", "close", "not seen", "not tracked", "ignored", "turn ", "lift ", "lower ", "unavailable"))
+    (sw, _), _ = cv2.getTextSize(status, FONT, 0.46, 1)
+    cv2.putText(
+        screen,
+        status,
+        ((SCREEN_WIDTH - sw) // 2, meta_y + 56),
+        FONT,
+        0.46,
+        ACCENT_AMBER if warn else ACCENT_EMERALD,
+        1,
+        cv2.LINE_AA,
+    )
+
     if target is not None:
-        preview_x = 25 if target[0] >= 0.5 else SCREEN_WIDTH - preview_size[0] - 25
-        preview_y = 175 if target[1] >= 0.5 else SCREEN_HEIGHT - preview_size[1] - 105
+        tx = int(target[0] * SCREEN_WIDTH)
+        ty = int(target[1] * SCREEN_HEIGHT)
+        draw_radial_target(screen, tx, ty, progress=progress, warn=warn)
+        if guidance is not None:
+            draw_guidance_badge(screen, guidance, tx, ty, target[1])
+
+    preview_w = min(340, SCREEN_WIDTH // 4)
+    preview_h = int(preview_w * 0.5625)
+    if target is not None:
+        preview_x = 28 if target[0] >= 0.5 else SCREEN_WIDTH - preview_w - 28
+        preview_y = TOP_BAR_HEIGHT + 52 if target[1] >= 0.5 else SCREEN_HEIGHT - preview_h - 28
     else:
-        preview_x = SCREEN_WIDTH - preview_size[0] - 35
-        preview_y = 175
+        preview_x = SCREEN_WIDTH - preview_w - 28
+        preview_y = SCREEN_HEIGHT - preview_h - 28
 
     draw_camera_preview(
         screen,
         frame,
         landmarks,
         (preview_x, preview_y),
-        preview_size
+        (preview_w, preview_h)
     )
-    draw_quit_button(screen)
     return screen
+
+
+def show_calibration_summary(window_name, ui_state, model, target_count):
+    cell_error_pct = float(model["loo_cell_error"] * 100.0)
+    rmse_x = int(round(float(model["loo_rmse_px"][0])))
+    rmse_y = int(round(float(model["loo_rmse_px"][1])))
+    warn = cell_error_pct > 45.0
+
+    cw, ch = 540, 320
+    cx = (SCREEN_WIDTH - cw) // 2
+    cy = (SCREEN_HEIGHT - ch) // 2 + 12
+    continue_rect = (cx + 32, cy + ch - 76, 280, 46)
+    retry_rect = (cx + 328, cy + ch - 76, 180, 46)
+
+    ui_state["summary_active"] = True
+    ui_state["summary_choice"] = None
+    ui_state["summary_continue_rect"] = continue_rect
+    ui_state["summary_retry_rect"] = retry_rect
+
+    try:
+        while True:
+            screen = np.full((SCREEN_HEIGHT, SCREEN_WIDTH, 3), BG_CANVAS, dtype=np.uint8)
+            ui_state["top_rects"] = draw_top_bar(screen, show_camera_toggle=False, right_mode="quit")
+            ui_state["top_right_mode"] = "quit"
+
+            draw_soft_shadow(screen, (cx, cy, cw, ch), radius=16, offset_y=6, alpha=0.07)
+            draw_rounded_rect(screen, (cx, cy, cw, ch), 16, fill_color=BG_SURFACE, border_color=BORDER_HAIRLINE, thickness=1)
+
+            cv2.putText(screen, "Eye calibration saved", (cx + 32, cy + 48), FONT, 0.78, TEXT_PRIMARY, 2, cv2.LINE_AA)
+            lead = (
+                "Error is high relative to a square. Check lighting or recalibrate."
+                if warn
+                else "Saved locally for reuse next time you launch Eye mode."
+            )
+            cv2.putText(screen, lead, (cx + 32, cy + 82), FONT, 0.44, TEXT_SECONDARY, 1, cv2.LINE_AA)
+
+            cv2.line(screen, (cx + 32, cy + 108), (cx + cw - 32, cy + 108), BORDER_HAIRLINE, 1)
+            cols = (
+                ("Est. cell error", f"{cell_error_pct:.1f}%", ACCENT_AMBER if warn else ACCENT_EMERALD),
+                ("RMSE X / Y", f"{rmse_x}/{rmse_y}px", TEXT_PRIMARY),
+                ("Targets", str(target_count), TEXT_PRIMARY),
+            )
+            for idx, (label, val, col) in enumerate(cols):
+                mx = cx + 32 + idx * 165
+                cv2.putText(screen, label, (mx, cy + 146), FONT, 0.42, TEXT_MUTED, 1, cv2.LINE_AA)
+                cv2.putText(screen, val, (mx, cy + 184), FONT, 0.78, col, 2, cv2.LINE_AA)
+            cv2.line(screen, (cx + 32, cy + 214), (cx + cw - 32, cy + 214), BORDER_HAIRLINE, 1)
+
+            draw_button(screen, continue_rect, "Continue to difficulty", variant="primary", scale=0.49)
+            draw_button(screen, retry_rect, "Recalibrate", scale=0.49)
+
+            cv2.imshow(window_name, screen)
+            key = cv2.waitKey(20) & 0xFF
+            if key in (ord("q"), ord("Q"), 27) or ui_state.get("quit"):
+                return "quit"
+            if key in (13, ord(" ")) or ui_state.get("summary_choice") == "continue":
+                return "continue"
+            if key in (ord("r"), ord("R")) or ui_state.get("summary_choice") == "retry":
+                return "retry"
+    finally:
+        ui_state["summary_active"] = False
 
 
 def read_camera_result(cap, landmarker, previous_timestamp_ms):
@@ -486,9 +946,11 @@ def wait_for_start(cap, landmarker, window_name, ui_state, voice):
     button_rect = ui_state["start_rect"]
     reuse_rect = ui_state.get("reuse_rect")
     reuse_available = ui_state.get("reuse_available", False)
+    ui_state["welcome_active"] = True
 
     timestamp_ms = 0
-    while True:
+    try:
+      while True:
         frame, landmarks, timestamp_ms = read_camera_result(
             cap,
             landmarker,
@@ -504,9 +966,15 @@ def wait_for_start(cap, landmarker, window_name, ui_state, voice):
                 frame_height
             )
 
-        quality_message = get_camera_quality_message(frame, landmarks)
-        ready = measurements is not None and quality_message is None
-        status = quality_message or "Eyes and irises detected. Ready to start."
+        readiness = get_camera_readiness(frame, landmarks)
+        ready = readiness["ready"]
+        status = readiness["message"] or "Eyes and irises detected. Ready to start."
+        reuse_available = ui_state.get("reuse_available", False)
+
+        if ui_state.get("voice_changed"):
+            ui_state["voice_changed"] = False
+            voice.close()
+            voice = VoiceCommands(enabled=bool(ui_state["settings"].get("voice_enabled", True)))
 
         screen = draw_welcome_screen(
             frame,
@@ -516,14 +984,27 @@ def wait_for_start(cap, landmarker, window_name, ui_state, voice):
             ready,
             reuse_rect,
             reuse_available,
-            ui_state.get("head_rect")
+            ui_state.get("head_rect"),
+            readiness=readiness,
+            ui_state=ui_state,
         )
         cv2.imshow(window_name, screen)
         key = cv2.waitKey(1) & 0xFF
         command = voice.poll()
 
+        if key == 27 and (ui_state.get("settings_open") or ui_state.get("guide_open")):
+            ui_state["settings_open"] = False
+            ui_state["guide_open"] = False
+            ui_state["confirm_score"] = False
+            ui_state["confirm_cal"] = False
+            continue
+
         if key in (ord("q"), ord("Q"), 27) or ui_state["quit"] or command == "quit":
             return None
+
+        if ui_state.get("settings_open") or ui_state.get("guide_open"):
+            ui_state["start"] = False
+            continue
 
         if key in (ord(" "), ord("f"), ord("F")) or command == "eyes":
             ui_state["start"] = False
@@ -545,6 +1026,8 @@ def wait_for_start(cap, landmarker, window_name, ui_state, voice):
             if ready:
                 return timestamp_ms, ui_state.get("mode", "full")
             print("Start is available when both eyes and irises are visible.")
+    finally:
+        ui_state["welcome_active"] = False
 
 
 def run_eye_check_stage(cap, landmarker, window_name, timestamp_ms, ui_state):
@@ -598,7 +1081,8 @@ def run_eye_check_stage(cap, landmarker, window_name, timestamp_ms, ui_state):
             progress,
             frame,
             landmarks,
-            BOARD_CENTER_TARGET
+            BOARD_CENTER_TARGET,
+            ui_state=ui_state,
         )
         cv2.imshow(window_name, screen)
         key = cv2.waitKey(1) & 0xFF
@@ -658,7 +1142,8 @@ def collect_neutral_pose(cap, landmarker, window_name, timestamp_ms, ui_state):
             min(1.0, elapsed / NEUTRAL_SECONDS),
             frame,
             landmarks,
-            BOARD_CENTER_TARGET
+            BOARD_CENTER_TARGET,
+            ui_state=ui_state,
         )
         cv2.imshow(window_name, screen)
         key = cv2.waitKey(1) & 0xFF
@@ -752,7 +1237,8 @@ def collect_pose_correction(
                 elapsed / POSE_TEST_SECONDS,
                 frame,
                 landmarks,
-                BOARD_CENTER_TARGET
+                BOARD_CENTER_TARGET,
+                ui_state=ui_state,
             )
             cv2.imshow(window_name, screen)
             key = cv2.waitKey(1) & 0xFF
@@ -917,7 +1403,8 @@ def verify_saved_calibration(cap, landmarker, window_name, timestamp_ms, ui_stat
                 min(1.0, elapsed / (settle_seconds + record_seconds)),
                 frame,
                 landmarks,
-                target[1:]
+                target[1:],
+                ui_state=ui_state,
             )
             cv2.imshow(window_name, screen)
             key = cv2.waitKey(1) & 0xFF
@@ -993,14 +1480,25 @@ def main():
         cv2.WINDOW_FULLSCREEN
     )
 
+    layout = get_welcome_layout(SCREEN_WIDTH, SCREEN_HEIGHT)
+    saved_settings = load_settings()
+    if "--no-voice" in sys.argv:
+        saved_settings["voice_enabled"] = False
     ui_state = {
-        "start_rect": (70, SCREEN_HEIGHT - 245, 330, 68),
-        "reuse_rect": (420, SCREEN_HEIGHT - 245, 330, 68),
-        "head_rect": (70, SCREEN_HEIGHT - 345, 680, 76),
+        "head_rect": layout["head_rect"],
+        "start_rect": layout["start_rect"],
+        "reuse_rect": layout["reuse_rect"],
         "reuse_available": os.path.exists(OUTPUT_FILE) and os.path.exists(POSE_CORRECTION_FILE),
         "mode": "full",
         "start": False,
-        "quit": False
+        "quit": False,
+        "settings": saved_settings,
+        "settings_open": False,
+        "guide_open": False,
+        "confirm_score": False,
+        "confirm_cal": False,
+        "dragging_slider": False,
+        "voice_changed": False,
     }
     cv2.setMouseCallback(
         window_name,
@@ -1020,7 +1518,7 @@ def main():
         with FaceLandmarker.create_from_options(options) as landmarker:
 
             # Voice is only used on the start screen; the game listens again itself.
-            voice = VoiceCommands(enabled="--no-voice" not in sys.argv)
+            voice = VoiceCommands(enabled=bool(saved_settings.get("voice_enabled", True)) and "--no-voice" not in sys.argv)
             try:
                 start_result = wait_for_start(
                     cap,
@@ -1183,24 +1681,16 @@ def main():
                         status = f"Attempt {attempt}/{MAX_TARGET_ATTEMPTS}: {status}"
 
                     screen = draw_stage_screen(
-                        f"STEP 3 OF 5  |  TARGET {target_index + 1}/{len(TARGETS)}: {name.upper()}",
+                        f"STEP 3 OF 5  |  TARGET {target_index + 1}/{len(TARGETS)}: {name}",
                         "Look at the target using only your eyes. Keep your head facing forward.",
                         status,
                         progress,
                         frame,
                         face,
-                        (target_x, target_y)
+                        (target_x, target_y),
+                        guidance=guidance.split(" | ")[0] if guidance is not None else None,
+                        ui_state=ui_state,
                     )
-                    if guidance is not None:
-                        # Beside the dot, so the player need not look away to read it.
-                        draw_text(
-                            screen,
-                            guidance.split(" | ")[0],
-                            int(target_x * SCREEN_WIDTH) - 85,
-                            int(target_y * SCREEN_HEIGHT) + (65 if target_y < 0.7 else -50),
-                            0.7,
-                            (30, 30, 200)
-                        )
 
                     cv2.imshow(window_name, screen)
 
@@ -1397,52 +1887,59 @@ def main():
                 ]
             }
 
+            cap.release()
+            # Keep the fullscreen window and mouse callback alive for the summary card.
+            calibration_array = np.array(
+                calibration_data,
+                dtype=np.float64
+            )
+            if len(calibration_array) != len(TARGETS):
+                print("Calibration incomplete. No new file saved.")
+                return False
+
+            np.save(
+                OUTPUT_FILE,
+                calibration_array
+            )
+
+            with open(POSE_CORRECTION_FILE, "w", encoding="utf-8") as correction_file:
+                json.dump(pose_correction, correction_file, indent=2)
+
+            print()
+            print("======================================")
+            print("CALIBRATION COMPLETED")
+            print("======================================")
+
+            print("Saved to:", OUTPUT_FILE)
+            print("Saved head refinement to:", POSE_CORRECTION_FILE)
+            print("Data shape:", calibration_array.shape)
+
+            print()
+            print("Calibration measurements:")
+
+            for row in calibration_array:
+                print(
+                    f"Target ({row[0]:.2f}, {row[1]:.2f}) | "
+                    f"Eye ({row[2]:.5f}, {row[3]:.5f}) | "
+                    f"STD ({row[8]:.5f}, {row[9]:.5f})"
+                )
+
+            summary_choice = show_calibration_summary(
+                window_name,
+                ui_state,
+                fit_gaze_model(calibration_array),
+                len(calibration_array),
+            )
+
     finally:
 
         cap.release()
         cv2.destroyAllWindows()
 
-    # ==========================================
-    # SAVE CALIBRATION
-    # ==========================================
-
-    calibration_data = np.array(
-        calibration_data,
-        dtype=np.float64
-    )
-
-    if len(calibration_data) != len(TARGETS):
-
-        print("Calibration incomplete. No new file saved.")
+    if summary_choice == "quit":
         return False
-
-    np.save(
-        OUTPUT_FILE,
-        calibration_data
-    )
-
-    with open(POSE_CORRECTION_FILE, "w", encoding="utf-8") as correction_file:
-        json.dump(pose_correction, correction_file, indent=2)
-
-    print()
-    print("======================================")
-    print("CALIBRATION COMPLETED")
-    print("======================================")
-
-    print("Saved to:", OUTPUT_FILE)
-    print("Saved head refinement to:", POSE_CORRECTION_FILE)
-    print("Data shape:", calibration_data.shape)
-
-    print()
-    print("Calibration measurements:")
-
-    for row in calibration_data:
-
-        print(
-            f"Target ({row[0]:.2f}, {row[1]:.2f}) | "
-            f"Eye ({row[2]:.5f}, {row[3]:.5f}) | "
-            f"STD ({row[8]:.5f}, {row[9]:.5f})"
-        )
+    if summary_choice == "retry":
+        return main()
 
     return True
 

@@ -157,10 +157,15 @@ def get_head_pose(landmarks, frame_width, frame_height):
 
 
 def get_board_geometry():
-    """Return left, top, cell width and cell height of a board that fills the screen."""
-    top = int(SCREEN_HEIGHT * 0.115)
-    cell_width = int(SCREEN_WIDTH * 0.94) // 3
-    cell_height = (SCREEN_HEIGHT - top - 12) // 3
+    """Return left, top, cell width and cell height of a balanced studio board."""
+    top = max(132, int(SCREEN_HEIGHT * 0.165))
+    bottom_margin = 24
+    side_margin = max(24, int(SCREEN_WIDTH * 0.04))
+    avail_height = max(240, SCREEN_HEIGHT - top - bottom_margin)
+    avail_width = max(240, SCREEN_WIDTH - side_margin * 2)
+    max_board_width = min(avail_width, max(int(avail_height * 1.48), 540))
+    cell_width = max_board_width // 3
+    cell_height = avail_height // 3
     return (SCREEN_WIDTH - cell_width * 3) // 2, top, cell_width, cell_height
 
 

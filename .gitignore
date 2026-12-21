@@ -5,6 +5,8 @@ __pycache__/
 *.log
 user_calibration.npy
 user_pose_correction.json
+user_settings.json
+user_scoreboard.json
 user_*.npy
 user_*.npz
 user_*.json
